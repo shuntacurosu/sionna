@@ -84,5 +84,25 @@ issues = "https://github.com/nvlabs/sionna/issues"
 [tool.pytest.ini_options]
 testpaths = ["test/unit"]
 
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-forked",
+    "pytest-xdist",
+    "ipykernel",
+]
+
+[tool.uv]
+# sphinx==9.1.0 (doc extra) requires Python >= 3.12
+environments = ["python_full_version >= '3.12'"]
+
 [tool.uv.sources]
 sionna-rt = { path = "ext/sionna-rt", editable = true }
+torch = [
+    { index = "pytorch-cu130", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
