@@ -90,6 +90,8 @@ dev = [
     "pytest-forked",
     "pytest-xdist",
     "ipykernel",
+    # torch.compile needs Triton; torch 2.14 pairs with Triton 3.8
+    "triton-windows>=3.8,<3.9; sys_platform == 'win32'",
 ]
 
 [tool.uv]
