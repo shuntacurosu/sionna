@@ -622,7 +622,9 @@ class Turbo3GPPInterleaver(Block):
 
         source = files(coeffs).joinpath("turbo_coeffs.csv")
         with as_file(source) as coeffs_file:
-            csv_reader = np.genfromtxt(coeffs_file, delimiter=",")
+            csv_reader = np.genfromtxt(
+                coeffs_file, delimiter=",", encoding="utf-8-sig"
+            )
             for line_count, row in enumerate(csv_reader):
                 if line_count > 0:  # Ignore header line
                     self.coeffs_dict[int(row[1])] = (int(row[2]), int(row[3]))
