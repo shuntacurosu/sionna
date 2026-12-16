@@ -431,6 +431,7 @@ class TestTDL:
         max_err = np.max(np.abs(est_tx_cov - tx_corr_mat_np))
         assert max_err <= self.MAX_ERR, f"Transmitter correlation error: {max_err}"
 
+    @pytest.mark.slow
     def test_spatial_correlation_joint_rx_tx(self, device):
         """Test spatial correlation with joint filtering"""
         num_rx_ant = 16
@@ -484,6 +485,7 @@ class TestTDL:
         max_err = np.max(np.abs(est_spatial_cov - spatial_corr_mat))
         assert max_err <= self.MAX_ERR, f"Spatial correlation error: {max_err}"
 
+    @pytest.mark.slow
     def test_no_spatial_correlation(self, device):
         """Test that no specified correlation leads to identity correlation"""
         num_rx_ant = 16
@@ -643,6 +645,7 @@ class TestTDL:
         max_err = np.max(np.abs(est_tx_cov - tx_corr_mat_np))
         assert max_err <= self.MAX_ERR, f"Transmitter correlation error: {max_err}"
 
+    @pytest.mark.slow
     def test_spatial_correlation_all_three_inputs(self, device):
         """Test that spatial_corr_mat takes priority over rx/tx_corr_mat"""
         num_rx_ant = 16

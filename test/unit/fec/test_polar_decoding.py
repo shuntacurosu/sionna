@@ -162,6 +162,7 @@ class TestPolarSCDecoder:
         for i in range(bs):
             assert torch.equal(c[0, :, :], c[i, :, :])
 
+    @pytest.mark.slow
     def test_torch_compile(self, device):
         """Test that torch.compile works as expected."""
         bs = 10
@@ -459,6 +460,7 @@ class TestPolarSCLDecoder:
         assert crc_status.all()
         assert torch.equal(u_crc, u_hat)
 
+    @pytest.mark.slow
     def test_torch_compile(self, device):
         """Test that torch.compile works for the tape-based SCL decoder."""
         bs = 10
@@ -846,6 +848,7 @@ class TestPolar5GDecoder:
             for i in range(bs):
                 assert torch.equal(c[0, :, :], c[i, :, :])
 
+    @pytest.mark.slow
     def test_torch_compile(self, device):
         """Test that torch.compile works for the supported decoders."""
         bs = 10

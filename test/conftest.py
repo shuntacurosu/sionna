@@ -68,11 +68,20 @@ def pytest_addoption(parser):
         type=int,
         help="Perform aggressive garbage collection every N tests (default: 50)",
     )
+    parser.addoption(
+        "--run-slow",
+        action="store_true",
+        default=False,
+        help="Also run tests marked as slow (skipped by default)",
+    )
 
 
 def pytest_configure(config) -> None:
     # Register custom markers
     config.addinivalue_line("markers", "gpu: mark test as GPU-only")
+    config.addinivalue_line(
+        "markers", "slow: mark test as slow (run with --run-slow)"
+    )
 
     # Configure PyTorch CUDA memory allocator for better memory management
     # during long test runs. This helps reduce memory fragmentation.
@@ -170,6 +179,16 @@ def clear_all_gpu_memory():
 
     # Additional gc pass to catch any lingering references
     gc.collect()
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip tests marked as slow unless --run-slow is given."""
+    if config.getoption("--run-slow"):
+        return
+    skip_slow = pytest.mark.skip(reason="slow test, use --run-slow to run")
+    for item in items:
+        if "slow" in item.keywords:
+            item.add_marker(skip_slow)
 
 
 def pytest_runtest_teardown(item, nextitem):

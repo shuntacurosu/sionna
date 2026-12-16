@@ -153,6 +153,7 @@ class TestOSDecoder:
         with pytest.raises(ValueError, match="must be binary"):
             OSDecoder(pcm_modified, is_pcm=True)
 
+    @pytest.mark.slow
     def test_torch_compile(self, device):
         """Test that torch.compile works as expected."""
         pcm, _, n, _ = load_parity_check_examples(2)
@@ -213,6 +214,7 @@ class TestOSDecoder:
                 np.array([7.08e-01, 2.68e-01, 2.61e-02, 1.94e-03]),
                 200, 1000, 1000, "default",
                 id="bch_63_45",
+                marks=pytest.mark.slow,
             ),
         ],
     )

@@ -176,6 +176,7 @@ def _assert_cdf_matches_snapshot(result, snapshot: dict) -> None:
     assert not failures, "Calibration CDF regression:\n" + "\n".join(failures)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case,snapshot_filename", CDF_CASES)
 def test_reduced_calibration_cdfs_match_generated_snapshots(
     case, snapshot_filename, device

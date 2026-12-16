@@ -220,6 +220,7 @@ class TestCDL:
         max_err = np.max(np.abs(ref_delays - delays))
         assert max_err <= self.MAX_ERR, f"CDL-{model}: delay error {max_err} > {self.MAX_ERR}"
 
+    @pytest.mark.slow
     @pytest.mark.parametrize("model", ["A", "B", "C", "D", "E"])
     def test_cdl_powers(self, device, precision, model):
         """Test that CDL powers match the specification"""

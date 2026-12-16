@@ -4,6 +4,7 @@
 #
 """Tests for the flat fading channel models"""
 
+import pytest
 import torch
 
 from sionna.phy.channel import (
@@ -38,6 +39,7 @@ class TestGenerateFlatFadingChannel:
         h = gen_chn(batch_size)
         assert h.dtype == torch.complex128
 
+    @pytest.mark.slow
     def test_with_spatial_correlation(self, device):
         """Verify that correlation matrices are correctly applied"""
         num_tx_ant = 4
@@ -66,6 +68,7 @@ class TestGenerateFlatFadingChannel:
         assert torch.allclose(r_tx, r_tx_hat, atol=1e-3)
         assert torch.allclose(r_rx, r_rx_hat, atol=1e-3)
 
+    @pytest.mark.slow
     def test_property_setter(self, device):
         """Verify that spatial_corr can be set dynamically"""
         num_tx_ant = 4
@@ -216,6 +219,7 @@ class TestFlatFadingChannel:
         # The variance should be approximately num_tx_ant (signal power) + no (noise)
         assert abs(y_var - (num_tx_ant + no)) < 0.1
 
+    @pytest.mark.slow
     def test_property_setter(self, device):
         """Verify that spatial_corr can be set dynamically on FlatFadingChannel"""
         num_tx_ant = 4

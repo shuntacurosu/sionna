@@ -577,6 +577,7 @@ class TestRaysGenerator:
 
         return samples
 
+    @pytest.mark.slow
     @pytest.mark.parametrize("model", ["rma", "umi", "uma"])
     @pytest.mark.parametrize("submodel", ["los", "nlos", "o2i"])
     def test_delays_distribution(self, ray_samples, model, submodel):
