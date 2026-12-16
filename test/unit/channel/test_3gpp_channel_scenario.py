@@ -377,8 +377,12 @@ class TestSpecVersion:
         v16_path = models.parameter_file("UMi_LoS.json", "16.1")
         v19_path = models.parameter_file("UMi_LoS.json", "19.2")
 
-        assert str(v16_path).endswith("models/v16_1/UMi_LoS.json")
-        assert str(v19_path).endswith("models/v19_2/UMi_LoS.json")
+        assert str(v16_path).replace("\\", "/").endswith(
+            "models/v16_1/UMi_LoS.json"
+        )
+        assert str(v19_path).replace("\\", "/").endswith(
+            "models/v19_2/UMi_LoS.json"
+        )
         assert v16_path.is_file()
         assert v19_path.is_file()
 
