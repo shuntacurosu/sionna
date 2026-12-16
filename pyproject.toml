@@ -97,6 +97,9 @@ dev = [
 [tool.uv]
 # sphinx==9.1.0 (doc extra) requires Python >= 3.12
 environments = ["python_full_version >= '3.12'"]
+# torch 2.14 pairs with Triton 3.8 (triton-windows in the dev group).
+# Move this range (CUDA platforms) and the triton-windows range together.
+constraint-dependencies = ["torch>=2.14,<2.15; sys_platform == 'win32' or sys_platform == 'linux'"]
 
 [tool.uv.sources]
 sionna-rt = { path = "ext/sionna-rt", editable = true }

@@ -9,6 +9,9 @@ supported-markers = [
     "python_full_version >= '3.12'",
 ]
 
+[manifest]
+constraints = [{ name = "torch", marker = "sys_platform == 'linux' or sys_platform == 'win32'", specifier = ">=2.14,<2.15", index = "https://download.pytorch.org/whl/cu130" }]
+
 [[package]]
 name = "accessible-pygments"
 version = "0.0.5"
