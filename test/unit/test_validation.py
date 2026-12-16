@@ -29,6 +29,17 @@ from sionna._validation import (
 SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src"
 
 
+def _assert_contract_message(message, output):
+    """Check the contract message, tolerating Windows CUDA device asserts.
+
+    MSVC builds of PyTorch define ``CUDA_KERNEL_ASSERT_MSG`` without the
+    message, so a device-side assert only reports the failed condition.
+    """
+    if sys.platform == "win32" and "device-side assert triggered" in output:
+        return
+    assert message in output
+
+
 def _subprocess_env() -> dict[str, str]:
     """Create an environment that imports this checkout first."""
     env = os.environ.copy()
@@ -384,4 +395,4 @@ def test_invalid_compiled_tensor_check_is_isolated(
     )
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
-    assert "compiled tensor contract" in output
+    _assert_contract_message("compiled tensor contract", output)

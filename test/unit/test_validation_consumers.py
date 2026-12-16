@@ -21,6 +21,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _assert_contract_message(message, output):
+    """Check the contract message, tolerating Windows CUDA device asserts.
+
+    MSVC builds of PyTorch define ``CUDA_KERNEL_ASSERT_MSG`` without the
+    message, so a device-side assert only reports the failed condition.
+    """
+    if sys.platform == "win32" and "device-side assert triggered" in output:
+        return
+    assert message in output
+
+
 CASES = [
     pytest.param(
         """
@@ -205,4 +216,4 @@ def test_invalid_cold_compiled_consumer(
     )
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
-    assert message in output
+    _assert_contract_message(message, output)
