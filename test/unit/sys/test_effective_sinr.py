@@ -157,6 +157,71 @@ class TestEffectiveSINR:
                             f"Mismatch at batch={batch}, ut={ut}"
                         )
 
+    @pytest.mark.parametrize("per_stream", [False, True])
+    def test_high_sinr_single_precision(self, device, per_stream):
+        """High SINR is not clipped to the maximum in single precision.
+
+        With beta=1.6 (MCS 0, table 1), exp(-sinr / beta) underflows to 0 in
+        single precision above an SINR of about 22.2 dB.
+        """
+        num_ofdm_symbols = 2
+        num_subcarriers = 4
+        num_streams_per_ut = 2
+        eesm = EESM(precision="single", device=device)
+        assert eesm.beta_tensor[0, 0].item() == pytest.approx(1.6)
+
+        # Flat SINR, across the whole range of effective SINR values
+        sinr_db = torch.tensor(
+            [-29.0, -10.0, 0.0, 15.0, 22.0, 22.5, 25.0, 29.0],
+            dtype=torch.float32,
+            device=device,
+        )
+        num_ut = sinr_db.numel()
+        sinr = torch.pow(10.0, sinr_db / 10.0)
+        sinr = sinr.reshape(1, 1, 1, num_ut, 1).expand(
+            1, num_ofdm_symbols, num_subcarriers, num_ut, num_streams_per_ut
+        ).clone()
+        # Unused resources do not contribute
+        sinr[:, 0, 0] = 0.0
+        mcs = torch.zeros(1, num_ut, dtype=torch.int32, device=device)
+
+        sinr_eff = eesm(sinr, mcs, mcs_table_index=1, per_stream=per_stream)
+
+        expected = torch.pow(10.0, sinr_db / 10.0).unsqueeze(0)
+        if per_stream:
+            expected = expected.unsqueeze(-1).expand(
+                1, num_ut, num_streams_per_ut
+            )
+        torch.testing.assert_close(sinr_eff, expected, rtol=1e-4, atol=0.0)
+
+        # Non-flat high SINR matches the double precision computation
+        eesm_double = EESM(
+            sinr_eff_max_db=60.0, precision="double", device=device
+        )
+        eesm_single = EESM(
+            sinr_eff_max_db=60.0, precision="single", device=device
+        )
+        generator = torch.Generator(device=device).manual_seed(1)
+        sinr_db = 20.0 + 30.0 * torch.rand(
+            3,
+            num_ofdm_symbols,
+            num_subcarriers,
+            num_ut,
+            num_streams_per_ut,
+            dtype=torch.float64,
+            device=device,
+            generator=generator,
+        )
+        sinr = torch.pow(10.0, sinr_db / 10.0)
+        sinr[:, 0, 1] = 0.0
+        mcs = torch.zeros(3, num_ut, dtype=torch.int32, device=device)
+        torch.testing.assert_close(
+            eesm_single(sinr.float(), mcs, per_stream=per_stream).double(),
+            eesm_double(sinr, mcs, per_stream=per_stream),
+            rtol=1e-4,
+            atol=0.0,
+        )
+
     @pytest.mark.parametrize("mode", ["default", "reduce-overhead"])
     def test_compiled(self, device, mode):
         """Test that EESM works with torch.compile."""
