@@ -122,7 +122,10 @@ class TestSysUtils:
         rx_tx_association = torch.eye(num_rx, num_tx, dtype=torch.int32)
 
         pathloss_all, pathloss_serving = get_pathloss(
-            h_freq, rx_tx_association=rx_tx_association, precision=precision
+            h_freq,
+            rx_tx_association=rx_tx_association,
+            precision=precision,
+            direction="downlink",
         )
 
         # Check shapes
@@ -141,6 +144,7 @@ class TestSysUtils:
                 h_freq,
                 rx_tx_association=invalid_association,
                 precision=precision,
+                direction="downlink",
             )
 
         incomplete_association = rx_tx_association.clone()
@@ -150,6 +154,7 @@ class TestSysUtils:
                 h_freq,
                 rx_tx_association=incomplete_association,
                 precision=precision,
+                direction="downlink",
             )
 
     @pytest.mark.parametrize(
@@ -230,6 +235,7 @@ class TestSysUtils:
             h_freq,
             rx_tx_association=association,
             precision=precision,
+            direction="downlink",
         )
 
         assert serving_without is None
@@ -247,6 +253,116 @@ class TestSysUtils:
             pathloss_with, dim1=-3, dim2=-2
         ).movedim(-1, -2)
         torch.testing.assert_close(pathloss_serving, expected_serving)
+
+    @pytest.mark.parametrize(
+        "association, direction",
+        [
+            # UT0->BS1, UT1->BS0, UT2->BS0, UT3->BS1
+            ([[0, 1, 1, 0], [1, 0, 0, 1]], None),
+            ([[0, 1, 1, 0], [1, 0, 0, 1]], "uplink"),
+            ([[0, 1], [1, 0], [1, 0], [0, 1]], None),
+            ([[0, 1], [1, 0], [1, 0], [0, 1]], "downlink"),
+            # As many users as base stations
+            ([[0, 1, 0], [0, 0, 1], [1, 0, 0]], "uplink"),
+            ([[0, 1, 0], [0, 0, 1], [1, 0, 0]], "downlink"),
+            ([[0, 1, 1], [1, 0, 0], [0, 0, 0]], "uplink"),
+            ([[0, 1, 0], [1, 0, 0], [1, 0, 0]], "downlink"),
+            # More base stations than users
+            ([[0, 1], [0, 0], [1, 0]], "uplink"),
+            ([[0, 0, 1], [1, 0, 0]], "downlink"),
+        ],
+        ids=[
+            "uplink-inferred",
+            "uplink",
+            "downlink-inferred",
+            "downlink",
+            "square-permutation-uplink",
+            "square-permutation-downlink",
+            "square-uplink",
+            "square-downlink",
+            "more-bs-uplink",
+            "more-bs-downlink",
+        ],
+    )
+    def test_get_pathloss_serving_follows_user_index(
+        self, device, precision, association, direction
+    ):
+        """Serving pathloss is ordered by user index in both directions."""
+        association = torch.tensor(association, dtype=torch.int32)
+        num_rx, num_tx = association.shape
+        cdtype = torch.complex64 if precision == "single" else torch.complex128
+        h_freq = torch.randn(
+            2, num_rx, 1, num_tx, 2, 3, 8, dtype=cdtype, device=device
+        )
+
+        extra_kwargs = {} if direction is None else {"direction": direction}
+        pathloss_all, pathloss_serving = get_pathloss(
+            h_freq,
+            rx_tx_association=association,
+            precision=precision,
+            **extra_kwargs,
+        )
+
+        is_uplink = direction == "uplink" or (
+            direction is None and num_rx < num_tx
+        )
+        if is_uplink:
+            # Users are the transmitters
+            serving_bs = association.argmax(dim=0).tolist()
+            expected = [
+                pathloss_all[..., bs, ut, :] for ut, bs in enumerate(serving_bs)
+            ]
+        else:
+            # Users are the receivers
+            serving_bs = association.argmax(dim=1).tolist()
+            expected = [
+                pathloss_all[..., ut, bs, :] for ut, bs in enumerate(serving_bs)
+            ]
+        torch.testing.assert_close(
+            pathloss_serving, torch.stack(expected, dim=-2)
+        )
+
+    @pytest.mark.parametrize(
+        "association, direction, match",
+        [
+            # The direction cannot be inferred from a square association
+            (torch.eye(3, dtype=torch.int32).tolist(), None, "direction"),
+            ([[1, 0], [0, 1]], "sideways", "direction"),
+            # Inferred as uplink: the first base station has no link
+            ([[0, 0, 1], [1, 0, 0]], None, "one serving link per user"),
+            # The number of links matches the number of users, but user 0 has
+            # two serving links and user 2 has none
+            ([[1, 1, 0, 0], [1, 0, 0, 1]], None, "one serving link per user"),
+            ([[1, 1], [0, 0], [0, 1]], "uplink", "one serving link per user"),
+            ([[1, 0, 1], [0, 1, 0]], "downlink", "one serving link per user"),
+        ],
+        ids=[
+            "square-without-direction",
+            "invalid-direction",
+            "more-bs-without-direction",
+            "two-links-per-user",
+            "uplink-two-links-per-user",
+            "downlink-two-links-per-user",
+        ],
+    )
+    def test_get_pathloss_invalid_association_or_direction(
+        self, device, precision, association, direction, match
+    ):
+        """Ambiguous directions and users without exactly one link raise."""
+        association = torch.tensor(association, dtype=torch.int32)
+        num_rx, num_tx = association.shape
+        cdtype = torch.complex64 if precision == "single" else torch.complex128
+        h_freq = torch.randn(
+            1, num_rx, 1, num_tx, 1, 2, 4, dtype=cdtype, device=device
+        )
+        extra_kwargs = {} if direction is None else {"direction": direction}
+        with pytest.raises(ValueError, match=match):
+            get_pathloss(
+                h_freq,
+                rx_tx_association=association,
+                precision=precision,
+                **extra_kwargs,
+            )
 
     def test_get_pathloss_compiles_fullgraph(self, device, precision):
         """Association validation and selection must remain in one graph."""

@@ -148,7 +148,7 @@ CASES = [
                 dtype=torch.complex64,
                 device="cuda:0",
             )
-            return get_pathloss(channel, association)
+            return get_pathloss(channel, association, direction="downlink")
         """,
         'checked(torch.tensor([[1, 2], [0, 1]]))',
         "rx_tx_association must contain binary values",

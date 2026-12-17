@@ -415,12 +415,21 @@ class EESM(EffectiveSINR):
         # [..., num_ut, 1, 1, 1]
         beta_expand1 = expand_to_rank(beta, sinr.dim(), axis=-1)
 
-        # Exponentiate SINR
+        # Exponents of the EESM terms. Unused resources are excluded by an
+        # exponent of -inf, i.e., a null term.
         # [..., num_ut, num_streams_per_ut, num_ofdm_symbols, num_subcarriers]
-        sinr_exp = torch.where(sinr > 0, torch.exp(-sinr / beta_expand1), torch.tensor(0.0, device=self.device))
+        exponent = torch.where(
+            sinr > 0,
+            -sinr / beta_expand1,
+            torch.tensor(float("-inf"), dtype=sinr.dtype, device=self.device),
+        )
 
-        # Log + average across resources
-        sinr_eff = torch.log(sinr_exp.sum(dim=axis) / num_used_res)
+        # Log of the average of the exponentiated SINR across used resources.
+        # It is computed in the log domain, since exp(-sinr / beta) underflows
+        # to 0 at high SINR.
+        sinr_eff = torch.logsumexp(exponent, dim=axis) - torch.log(
+            torch.clamp(num_used_res, min=1.0)
+        )
         beta_expand2 = expand_to_rank(beta, sinr_eff.dim(), axis=-1)
         # If per_stream is True: [..., num_ut, num_streams_per_ut]
         # If per_stream is False: [..., num_ut]

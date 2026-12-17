@@ -33,6 +33,10 @@ class PFSchedulerSUMIMO(Block):
     .. math::
         \operatorname{argmax}_{u} \frac{\tilde{R}_{t}(u,i)}{T_{t-1}(u)}.
 
+    The PF metric of a user with null achievable rate
+    :math:`\tilde{R}_{t}(u,i)=0` is 0, also when its throughput
+    :math:`T_{t-1}(u)` has decayed to 0.
+
     All streams within a scheduled resource element are assigned to the selected user.
 
     Let :math:`R_t(u)` be the rate achieved by user :math:`u` in slot :math:`t`.
@@ -227,8 +231,14 @@ class PFSchedulerSUMIMO(Block):
         # ----------------- #
         # Compute PF metric #
         # ----------------- #
+        # A user with null achievable rate has a null PF metric, also when its
+        # average achieved rate has decayed to 0 (0/0)
         # [batch_size, num_ofdm_sym, num_freq_res, num_ut]
-        pf_metric = rate_achievable_curr_slot / rate_achieved_past
+        pf_metric = torch.where(
+            rate_achievable_curr_slot > 0,
+            rate_achievable_curr_slot / rate_achieved_past,
+            torch.zeros((), dtype=self.dtype, device=rate_achieved_past.device),
+        )
 
         # Store for debugging access using in-place copy for torch.compile compatibility
         self._pf_metric.copy_(pf_metric)

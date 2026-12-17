@@ -123,6 +123,52 @@ class TestScheduler:
         schedule_count = is_scheduled.sum(dim=(0, 1, 3)).squeeze(-1)
         assert schedule_count[0] > schedule_count[1]
 
+    def test_zero_rate_user_is_not_scheduled(self, device, precision):
+        """A user with null achievable rate is not scheduled on resources
+        where another user has a positive achievable rate.
+
+        This holds also once its average achieved rate has decayed to exactly
+        0, where the PF metric would be 0/0.
+        """
+        num_ut = 3
+        num_freq_res = 4
+        num_ofdm_sym = 2
+        scheduler = PFSchedulerSUMIMO(
+            num_ut=num_ut,
+            num_freq_res=num_freq_res,
+            num_ofdm_sym=num_ofdm_sym,
+            beta=0.1,
+            precision=precision,
+            device=device,
+        )
+        dtype = scheduler.rate_achieved_past.dtype
+
+        # User 0 is out of coverage
+        rate_achievable_curr_slot = torch.ones(
+            num_ofdm_sym, num_freq_res, num_ut, dtype=dtype, device=device
+        )
+        rate_achievable_curr_slot[..., 0] = 0.0
+        rate_last_slot = torch.zeros(num_ut, dtype=dtype, device=device)
+
+        num_slots_at_zero_rate = 0
+        for _ in range(1000):
+            is_scheduled = scheduler(rate_last_slot, rate_achievable_curr_slot)
+            assert not torch.isnan(scheduler.pf_metric).any()
+            assert not is_scheduled[..., 0, :].any()
+            assert is_scheduled[..., 1:, :].any(dim=-1).sum() == (
+                num_ofdm_sym * num_freq_res
+            )
+            rate_last_slot = torch.sum(
+                is_scheduled[..., 0].to(dtype) * rate_achievable_curr_slot,
+                dim=(0, 1),
+            )
+            if scheduler.rate_achieved_past[0] == 0:
+                num_slots_at_zero_rate += 1
+                if num_slots_at_zero_rate == 3:
+                    break
+        # The average achieved rate of user 0 has reached 0
+        assert num_slots_at_zero_rate == 3
+
     def test_batch_processing(self, device, precision):
         """Test scheduler with batched inputs."""
         num_ut = 4

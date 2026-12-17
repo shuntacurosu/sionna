@@ -267,6 +267,11 @@ def downlink_fair_power_control(
         :func:`~sionna.phy.utils.bisection_method` used to compute the optimal
         power allocation, such as ``eps_x``, ``eps_y``, ``max_n_iter``,
         ``step_expand``.
+        The bisection operates on powers expressed in units of the average
+        power per allocated resource, :math:`\overline{P} / \sum_u r_u`, for
+        its accuracy not to depend on the power scale. The tolerances on power
+        quantities, such as ``eps_x``, are therefore expressed in this unit
+        rather than in Watt.
 
     :output tx_power: [..., num_ut], `torch.float`.
         Optimal total downlink power allocation :math:`r_u p_u^*` [Watt] for
@@ -475,6 +480,19 @@ def downlink_fair_power_control(
         max_power_bs,
         _scalar(0.0))
 
+    # ------------------- #
+    # Power normalization #
+    # ------------------- #
+    # The bisection tolerances are absolute. For the accuracy not to depend on
+    # the power budget nor on the number of allocated resources, powers are
+    # computed in units of the average power per allocated resource. In this
+    # unit, the power budget equals the total number of allocated resources.
+    # [...]
+    power_unit = max_power_bs / torch.sum(num_allocated_re, dim=-1)
+    # Batches with no power budget are not rescaled
+    power_unit = torch.where(power_unit > 0, power_unit, _scalar(1.0))
+    max_power_norm = max_power_bs / power_unit
+
     # ------------ #
     # Check inputs #
     # ------------ #
@@ -488,7 +506,7 @@ def downlink_fair_power_control(
     # [...]
     num_scheduled_uts = torch.sum(
         (num_allocated_re > 0).to(rdtype), dim=-1)
-    p_left = guaranteed_power_ratio * max_power_bs / num_scheduled_uts
+    p_left = guaranteed_power_ratio * max_power_norm / num_scheduled_uts
 
     # Minimum power per user (for one resource)
     # [..., num_ut]
@@ -500,7 +518,7 @@ def downlink_fair_power_control(
         p_left)
 
     # Maximum power per user (one resource)
-    p_right = max_power_bs.unsqueeze(-1) / num_allocated_re
+    p_right = max_power_norm.unsqueeze(-1) / num_allocated_re
     p_right = torch.where(
         num_allocated_re == 0,
         _scalar(0.0),
@@ -515,8 +533,8 @@ def downlink_fair_power_control(
     # ------------------------------------------ #
     # (Inverse of) optimal Lagrangian multiplier #
     # ------------------------------------------ #
-    # Channel quality
-    cq = 1 / (pathloss * interference_plus_noise)
+    # Channel quality, in units of the inverse of the power unit
+    cq = power_unit.unsqueeze(-1) / (pathloss * interference_plus_noise)
     # [...]
     mu_inv_star, _ = bisection_method(
         constraint_slackness,
@@ -528,7 +546,7 @@ def downlink_fair_power_control(
         fairness_val=fairness,
         cq=cq,
         num_resources=num_allocated_re,
-        max_power_bs_val=max_power_bs,
+        max_power_bs_val=max_power_norm,
         precision=precision,
         **kwargs)
 
@@ -540,15 +558,17 @@ def downlink_fair_power_control(
         mu_inv_star, fairness, cq, num_allocated_re
     )
 
-    # Compute total power across resources
-    tx_power = tx_power_per_re * num_allocated_re
-
     # ---------------- #
     # Achieved utility #
     # ---------------- #
+    # The utility does not depend on the power unit
     utility = num_allocated_re * torch.log(
         _scalar(1.0) + tx_power_per_re * cq
     )
+
+    # Compute total power across resources, in Watt
+    tx_power = tx_power_per_re * num_allocated_re * power_unit.unsqueeze(-1)
+    mu_inv_star = mu_inv_star * power_unit
 
     if return_lagrangian:
         return tx_power, utility, mu_inv_star

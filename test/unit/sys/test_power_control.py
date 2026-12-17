@@ -162,6 +162,62 @@ class TestPowerControl:
             atol=1e-3,
         )
 
+    @pytest.mark.parametrize("bs_max_power_dbm", [24.0, 46.0, 56.0])
+    @pytest.mark.parametrize("num_allocated_re", [1, 1000])
+    @pytest.mark.parametrize("fairness", [0.0, 1.0, 2.0])
+    def test_downlink_fair_power_control_total_power(
+        self, device, precision, bs_max_power_dbm, num_allocated_re, fairness
+    ):
+        """The total power matches the BS power budget, whatever its scale."""
+        rdtype = torch.float32 if precision == "single" else torch.float64
+        num_ut = 10
+        # Similar channel qualities, such that all users get power above
+        # their guaranteed share
+        pathloss = db_to_lin(
+            torch.linspace(100.0, 103.0, num_ut, dtype=rdtype, device=device),
+            precision=precision,
+        )
+        max_power = dbm_to_watt(
+            torch.tensor(bs_max_power_dbm, dtype=rdtype, device=device),
+            precision=precision,
+        )
+
+        tx_power, utility = downlink_fair_power_control(
+            pathloss,
+            interference_plus_noise=1e-16,
+            num_allocated_re=num_allocated_re,
+            bs_max_power_dbm=bs_max_power_dbm,
+            guaranteed_power_ratio=0.0,
+            fairness=fairness,
+            precision=precision,
+        )
+
+        assert (tx_power > 0).all()
+        assert torch.isfinite(utility).all()
+        torch.testing.assert_close(
+            tx_power.sum(dim=-1), max_power, rtol=1e-3, atol=0.0
+        )
+
+    def test_downlink_fair_power_control_kwargs(self, device, precision):
+        """Bisection parameters can be overridden via kwargs."""
+        rdtype = torch.float32 if precision == "single" else torch.float64
+        pathloss = db_to_lin(
+            torch.linspace(100.0, 103.0, 10, dtype=rdtype, device=device),
+            precision=precision,
+        )
+        kwargs = dict(
+            interference_plus_noise=1e-16,
+            num_allocated_re=1000,
+            bs_max_power_dbm=24.0,
+            guaranteed_power_ratio=0.0,
+            precision=precision,
+        )
+        tx_power_default, _ = downlink_fair_power_control(pathloss, **kwargs)
+        tx_power_coarse, _ = downlink_fair_power_control(
+            pathloss, eps_x=1e-1, eps_y=1e-1, max_n_iter=3, **kwargs
+        )
+        assert not torch.allclose(tx_power_coarse, tx_power_default)
+
     @pytest.mark.parametrize("mode", ["default", "reduce-overhead"])
     def test_ul_power_control_compiled(self, device, mode):
         """Test that open_loop_uplink_power_control works with torch.compile."""

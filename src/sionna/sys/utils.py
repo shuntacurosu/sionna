@@ -69,23 +69,36 @@ def get_pathloss(
     h_freq: torch.Tensor,
     rx_tx_association: Optional[torch.Tensor] = None,
     precision: Optional[Precision] = None,
+    direction: Optional[str] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""Computes the pathloss for each receiver-transmitter pair and, if the
     receiver-transmitter association is provided, the pathloss between each
     user and the associated base station.
 
     :param h_freq: OFDM channel matrix.
-    :param rx_tx_association: Its :math:`(i,j)` element is 1 if receiver
+    :param rx_tx_association: [num_rx, num_tx].
+        Its :math:`(i,j)` element is 1 if receiver
         :math:`i` is attached to transmitter :math:`j`, 0 otherwise. It must
         define exactly one serving link per user.
     :param precision: Precision used for internal calculations and outputs.
         If set to `None`, :attr:`~sionna.phy.config.Config.precision` is used.
+    :param direction: ``"downlink"`` | ``"uplink"`` | `None`.
+        Link direction. In downlink, the users are the receivers of
+        ``rx_tx_association``; in uplink, they are the transmitters.
+        If `None`, the direction is inferred from the shape of
+        ``rx_tx_association``, assuming that there are at least as many users
+        as base stations: downlink if ``num_rx > num_tx``, uplink if
+        ``num_rx < num_tx``. It must be specified if ``num_rx == num_tx``,
+        and if there are more base stations than users.
+        Only used if ``rx_tx_association`` is provided.
 
     :output pathloss_all_pairs: [..., num_rx, num_tx, num_ofdm_symbols], `torch.float`.
         Pathloss for each RX-TX pair and across OFDM symbols.
     :output pathloss_serving_tx: [..., num_ut, num_ofdm_symbols], `torch.float`.
-        Pathloss between each user and the associated base station. Only computed
-        if ``rx_tx_association`` is provided as input.
+        Pathloss between each user and the associated base station, ordered by
+        user index, i.e., along the receivers in downlink and along the
+        transmitters in uplink. Only computed if ``rx_tx_association`` is
+        provided as input.
 
     .. rubric:: Examples
 
@@ -100,6 +113,12 @@ def get_pathloss(
         print(pathloss_all.shape)
         # torch.Size([2, 4, 3, 14])
     """
+    if direction not in (None, "downlink", "uplink"):
+        raise ValueError(
+            "direction must be 'downlink', 'uplink', or None, "
+            f"got {direction!r}"
+        )
+
     if precision is None:
         dtype = config.dtype
     else:
@@ -129,11 +148,27 @@ def get_pathloss(
             message="rx_tx_association must contain binary values",
         )
 
-        # Each user has exactly one serving link. Depending on the direction,
-        # users are represented by either the RX or TX dimension.
-        num_ut = max(rx_tx_association.shape)
+        # Users are the receivers in downlink and the transmitters in uplink
+        num_rx, num_tx = rx_tx_association.shape
+        if direction is None:
+            if num_rx == num_tx:
+                raise ValueError(
+                    "direction must be specified when rx_tx_association is "
+                    "square (num_rx == num_tx)"
+                )
+            direction = "downlink" if num_rx > num_tx else "uplink"
+
+        if direction == "uplink":
+            # [num_ut, num_bs]
+            association_ut = rx_tx_association.transpose(0, 1)
+            # [..., num_ut, num_bs, num_ofdm_symbols]
+            pathloss_ut_bs = pathloss_all_pairs.transpose(-3, -2)
+        else:
+            association_ut = rx_tx_association
+            pathloss_ut_bs = pathloss_all_pairs
+
         check_tensor_all(
-            rx_tx_association.sum() == num_ut,
+            association_ut.sum(dim=-1) == 1,
             name="rx_tx_association",
             message=(
                 "rx_tx_association must define exactly one serving link "
@@ -141,29 +176,17 @@ def get_pathloss(
             ),
         )
 
-        # Extract all marked links in the same receiver-major order as Boolean
-        # indexing, without introducing a data-dependent output shape.
-        association_flat = rx_tx_association.reshape(-1).to(torch.bool)
-        flat_indices = torch.arange(
-            association_flat.numel(), device=pathloss_all_pairs.device
+        # Index of the serving base station of each user
+        # [num_ut]
+        serving_bs = torch.argmax(association_ut.to(torch.int32), dim=-1)
+        # [..., num_ut, 1, num_ofdm_symbols]
+        serving_bs = serving_bs.reshape(-1, 1, 1).expand(
+            *pathloss_ut_bs.shape[:-2], 1, pathloss_ut_bs.shape[-1]
         )
-        sort_keys = torch.where(
-            association_flat,
-            flat_indices,
-            flat_indices + association_flat.numel(),
-        )
-        serving_indices = torch.argsort(sort_keys)[:num_ut]
-
-        pathloss_flat = pathloss_all_pairs.flatten(start_dim=-3, end_dim=-2)
-        serving_indices = insert_dims(
-            serving_indices, num_dims=pathloss_flat.dim() - 2, axis=0
-        )
-        serving_indices = serving_indices.unsqueeze(-1).expand(
-            *pathloss_flat.shape[:-2], num_ut, pathloss_flat.shape[-1]
-        )
+        # [..., num_ut, num_ofdm_symbols]
         pathloss_serving_tx = torch.gather(
-            pathloss_flat, dim=-2, index=serving_indices
-        )
+            pathloss_ut_bs, dim=-2, index=serving_bs
+        ).squeeze(-2)
 
     return pathloss_all_pairs, pathloss_serving_tx
 
