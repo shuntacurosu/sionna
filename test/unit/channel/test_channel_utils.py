@@ -26,6 +26,7 @@ from sionna.phy.channel import (
     rad_2_deg,
     wrap_angle_0_360,
     drop_uts_in_sector,
+    generate_uts_topology,
     set_3gpp_scenario_parameters,
     relocate_uts,
     gen_single_sector_topology,
@@ -342,6 +343,38 @@ class TestDropUtsInSector:
         with pytest.raises(ValueError, match="half the inter-site distance"):
             gen_single_sector_topology(
                 2, 10, "uma", min_bs_ut_dist=55.0, isd=100.0, device=device
+            )
+
+    def test_negative_min_distance_raises(self, device):
+        """A negative minimum distance raises, also via the generators."""
+        with pytest.raises(ValueError, match="non-negative"):
+            drop_uts_in_sector(2, 10, -30.0, 500.0, device=device)
+        with pytest.raises(ValueError, match="non-negative"):
+            gen_single_sector_topology(
+                2, 10, "uma", min_bs_ut_dist=-30.0, device=device
+            )
+        with pytest.raises(ValueError, match="non-negative"):
+            gen_single_sector_topology_interferers(
+                2, 10, 4, "uma", min_bs_ut_dist=-30.0, device=device
+            )
+
+        def scalar(value):
+            return torch.tensor(value, device=device)
+
+        with pytest.raises(ValueError, match="non-negative"):
+            generate_uts_topology(
+                2,
+                10,
+                "sector",
+                torch.zeros(2, device=device),
+                scalar(-30.0),
+                scalar(500.0),
+                scalar(1.5),
+                scalar(1.5),
+                scalar(0.8),
+                scalar(0.0),
+                scalar(0.0),
+                device=device,
             )
 
     def test_min_distance_is_2d_and_heights_are_deprecated(self, device):

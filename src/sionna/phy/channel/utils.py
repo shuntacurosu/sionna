@@ -1104,8 +1104,8 @@ def drop_uts_in_sector(
     :param batch_size: Batch size
     :param num_ut: Number of UTs to sample per batch example
     :param min_bs_ut_dist: Minimum 2D BS-UT distance, i.e., on the X-Y
-        plane [m]. It must not exceed half the inter-site distance, else a
-        `ValueError` is raised. A negative value is treated as 0.
+        plane [m]. It must be non-negative and must not exceed half the
+        inter-site distance, else a `ValueError` is raised.
     :param isd: Inter-site distance, i.e., the distance between two adjacent
         base stations [m]
     :param bs_height: Deprecated. BS height, i.e., distance between the BS
@@ -1162,6 +1162,7 @@ def drop_uts_in_sector(
     else:
         r = (isd * 0.5).to(dtype=dtype, device=device)
 
+    check_tensor(d_min >= 0, "min_bs_ut_dist must be non-negative")
     # The minimum distance is reached along the normal to the cell edge, at
     # distance isd / 2 from the BS
     check_tensor(
@@ -1170,9 +1171,8 @@ def drop_uts_in_sector(
         "inter-site distance",
     )
 
-    # Minimum squared distance between BS and UT on the X-Y plane. A negative
-    # minimum distance is treated as 0.
-    r_min2 = torch.clamp(d_min, min=0.0) ** 2
+    # Minimum squared distance between BS and UT on the X-Y plane
+    r_min2 = d_min**2
 
     # UTs are dropped uniformly by area within half of the sector, at angle
     # alpha_half in (-pi/6, pi/6) from the normal to the cell edge. Each UT
