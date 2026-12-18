@@ -332,6 +332,31 @@ class TestDropUtsInSector:
             distances >= min_bs_ut_dist - 0.1
         )  # Small tolerance for numerical errors
 
+    def test_uniform_by_area(self, device):
+        """UTs are dropped uniformly by area within the sector."""
+        cell_radius = 1.0
+        ut_loc = drop_uts_in_sector(
+            2000, 20, 0.0, cell_radius * math.sqrt(3.0), device=device
+        ).to(torch.float64)
+        dist = torch.linalg.vector_norm(ut_loc, dim=-1)
+        assert torch.all(dist <= cell_radius + 1e-5)
+        # Angle from the normal to the closest cell edge, in [0, 30] degrees.
+        # Cell corners are at multiples of 60 degrees.
+        angle = torch.rad2deg(torch.atan2(ut_loc[..., 1], ut_loc[..., 0])) % 60.0
+        angle_from_normal = torch.abs(angle - 30.0)
+
+        # Fraction of the sector area within 15 degrees from an edge normal
+        frac = (angle_from_normal < 15.0).to(torch.float64).mean().item()
+        frac_expected = math.tan(math.pi / 12) / math.tan(math.pi / 6)
+        assert abs(frac - frac_expected) < 0.012
+
+        # Within the inscribed circle, the density along the edge normals
+        # equals the density towards the corners
+        in_circle = dist < 0.8 * cell_radius
+        num_edge = torch.sum(in_circle & (angle_from_normal < 5.0)).item()
+        num_corner = torch.sum(in_circle & (angle_from_normal > 25.0)).item()
+        assert abs(num_edge / num_corner - 1.0) < 0.1
+
 
 class TestSet3gppScenarioParameters:
     """Tests for set_3gpp_scenario_parameters function"""
