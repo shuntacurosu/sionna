@@ -4,11 +4,14 @@
 #
 """Physical layer abstraction for Sionna SYS"""
 
+import copy
 import datetime
 import json
 import logging
 import os
+import shutil
 import time
+import uuid
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -326,6 +329,48 @@ class PHYAbstraction(Block):
             table = json.load(f, object_hook=dict_keys_to_int)
         return table
 
+    @staticmethod
+    def _get_mcs_entry(
+        table: Dict, category: int, table_index: int, mcs: int
+    ) -> Optional[Dict]:
+        """Returns the entry of a BLER table for the given category, table
+        index and MCS, or `None` if it does not exist."""
+        try:
+            return table["category"][category]["index"][table_index]["MCS"][mcs]
+        except KeyError:
+            return None
+
+    @staticmethod
+    def _set_mcs_entry(
+        table: Dict, category: int, table_index: int, mcs: int, entry: Dict
+    ) -> None:
+        """Sets the entry of a BLER table for the given category, table index
+        and MCS."""
+        table_cat = table["category"].setdefault(category, {"index": {}})
+        table_idx = table_cat["index"].setdefault(table_index, {"MCS": {}})
+        table_idx["MCS"][mcs] = entry
+
+    @staticmethod
+    def _write_table(table: Dict, filename: str) -> None:
+        """Writes a table to a JSON file.
+
+        The table is first written to a temporary file, which then replaces
+        ``filename``. If writing fails, ``filename`` is left untouched.
+
+        :param table: Table to be written
+        :param filename: Name of the JSON file
+        """
+        filename_tmp = f"{filename}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(filename_tmp, "x", encoding="utf-8") as file:
+                json.dump(table, file, indent=6)
+            if os.path.isfile(filename):
+                shutil.copymode(filename, filename_tmp)
+            os.replace(filename_tmp, filename)
+        finally:
+            if os.path.exists(filename_tmp):
+                os.remove(filename_tmp)
+
     # ----------- #
     # BLER tables #
     # ----------- #
@@ -364,6 +409,8 @@ class PHYAbstraction(Block):
             )
         # Check table validity
         self.validate_bler_table()
+        # Interpolate the new table
+        self._update_interpolation()
 
     def _get_batch_size_interp_mat(self) -> List[int]:
         """Compute the batch size of interpolation tensors."""
@@ -704,6 +751,69 @@ class PHYAbstraction(Block):
     # -------------------- #
     # Interpolation method #
     # -------------------- #
+    def _update_interpolation(self) -> None:
+        """Interpolates the BLER and SINR tables over the interpolation grids,
+        if these are defined."""
+        if (self._bler_table is None) or (self._cbs_interp is None):
+            return
+        if self._snr_dbs_interp is not None:
+            self._interpolate_bler()
+        if self._blers_interp is not None:
+            self._interpolate_snr()
+
+    def _get_bler_curves(self, table_mcs_entry: Dict) -> Tuple[np.ndarray, np.ndarray]:
+        """Returns the CBS values and the corresponding BLER curves of an MCS
+        entry of the BLER table.
+
+        If a single CBS is available, its BLER curve is assumed to hold for any
+        CBS. It is then replicated across the CBS interpolation grid, such that
+        the interpolation is performed across SINR only.
+
+        :param table_mcs_entry: Entry of ``self.bler_table`` for a given
+            category, table index and MCS
+
+        :output cbs_vec: [num_cbs], CBS values, in increasing order
+        :output bler_mat: [num_cbs, num_snr], BLER curves
+        """
+        # CBS values in increasing order, as required for interpolation
+        cbs_vec = np.sort(np.array(list(table_mcs_entry["CBS"].keys())))
+        bler_mat = np.array(
+            [table_mcs_entry["CBS"][cbs]["BLER"] for cbs in cbs_vec], dtype=float
+        )
+        if len(cbs_vec) == 1:
+            # At least two distinct values, including all grid points
+            cbs_rep = np.union1d(self._cbs_interp, [cbs_vec[0], cbs_vec[0] + 1])
+            bler_mat = np.tile(bler_mat, (len(cbs_rep), 1))
+            cbs_vec = cbs_rep
+        return cbs_vec, bler_mat
+
+    @staticmethod
+    def _unique_bler_curve(
+        snr_db: np.ndarray, bler: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Removes repeated BLER values from a BLER curve, such that the SINR
+        is a function of the BLER.
+
+        Among the points sharing the same BLER value, the one with the largest
+        SINR is kept for the highest BLER value, and the one with the smallest
+        SINR otherwise. For a non-increasing BLER curve, the SINR is then
+        interpolated between the points where the curve starts and stops
+        decreasing.
+
+        :param snr_db: [num_snr], SINR values [dB]
+        :param bler: [num_snr], BLER values
+
+        :output snr_db: [num_unique], SINR values [dB]
+        :output bler: [num_unique], BLER values, without repetitions
+        """
+        bler_max = np.max(bler)
+        keep = []
+        for bler_val in np.unique(bler):
+            idx = np.flatnonzero(bler == bler_val)
+            keep.append(idx[-1] if bler_val == bler_max else idx[0])
+        keep = np.sort(keep)
+        return snr_db[keep], bler[keep]
+
     def _interpolate_bler(self) -> None:
         """Interpolates the BLER over a fine (CBS, SINR) grid."""
         if self._bler_table is None:
@@ -730,13 +840,11 @@ class PHYAbstraction(Block):
                 ]
 
                 for mcs in table_mcs:
-                    cbs_vec = list(table_mcs[mcs]["CBS"].keys())
                     snr_vec = table_mcs[mcs]["SNR_db"]
 
                     # Collect BLER values
-                    bler_val = np.zeros((len(cbs_vec), len(snr_vec)))
-                    for idx_cbs, cbs in enumerate(cbs_vec):
-                        bler_val[idx_cbs, :] = table_mcs[mcs]["CBS"][cbs]["BLER"]
+                    # [num_cbs, num_snr]
+                    cbs_vec, bler_val = self._get_bler_curves(table_mcs[mcs])
 
                     # Interpolate BLER
                     try:
@@ -748,7 +856,7 @@ class PHYAbstraction(Block):
                             self._snr_dbs_interp,
                             **self._kwargs,
                         )
-                    except ValueError as e:
+                    except (ValueError, RuntimeError) as e:
                         warnings.warn(
                             f"SINR-to-BLER interpolation failed for "
                             f"category {category}, "
@@ -795,15 +903,19 @@ class PHYAbstraction(Block):
 
                 for mcs in table_mcs:
                     # Collect values of SNR, CBS and BLER in arrays
-                    snr_vec = table_mcs[mcs]["SNR_db"]
-                    cbs_vec = list(table_mcs[mcs]["CBS"].keys())
+                    snr_vec = np.array(table_mcs[mcs]["SNR_db"], dtype=float)
+                    # [num_cbs, num_snr]
+                    cbs_vec, bler_mat = self._get_bler_curves(table_mcs[mcs])
+                    if len(table_mcs[mcs]["CBS"]) == 1:
+                        # The same BLER curve holds for all CBS values. Remove
+                        # repeated BLER values, which make the SINR ambiguous.
+                        snr_vec, bler_curve = self._unique_bler_curve(
+                            snr_vec, bler_mat[0]
+                        )
+                        bler_mat = np.tile(bler_curve, (len(cbs_vec), 1))
                     snr_vec_tile = np.tile(snr_vec, len(cbs_vec))
                     cbs_vec_rep = np.repeat(cbs_vec, len(snr_vec))
-                    bler_vec = [
-                        bler
-                        for cbs in cbs_vec
-                        for bler in table_mcs[mcs]["CBS"][cbs]["BLER"]
-                    ]
+                    bler_vec = bler_mat.reshape(-1)
                     try:
                         # Interpolate the SNR as a function of CBS and BLER
                         snr_interp = self._snr_interp_fun(
@@ -814,7 +926,7 @@ class PHYAbstraction(Block):
                             self._blers_interp,
                             **self._kwargs,
                         )
-                    except ValueError as e:
+                    except (ValueError, RuntimeError) as e:
                         warnings.warn(
                             f"BLER-to-SINR interpolation failed for "
                             f"category {category}, "
@@ -1014,7 +1126,9 @@ class PHYAbstraction(Block):
         corresponding block error rate (BLER) via Monte-Carlo simulations for
         different MCS indices, code block sizes and channel types.
         Note that the newly computed table is merged with the internal
-        ``self.bler_table``.
+        ``self.bler_table``: each MCS entry of the new table replaces the
+        corresponding entry of ``self.bler_table``, as if ``filename`` was
+        loaded via :attr:`bler_table_filenames`.
 
         The simulation continues with the next SNR point after
         ``max_mc_iter`` batches of size ``batch_size`` have been simulated.
@@ -1036,6 +1150,12 @@ class PHYAbstraction(Block):
             If `None`, results are not saved.
         :param write_mode: If 'w', then ``filename`` is rewritten.
             If 'a', then the produced results are appended to ``filename``.
+            For an MCS already in ``filename``, the new BLER curves are
+            added to the existing ones, replacing those with the same code
+            block size. This requires the existing entry to share the same
+            ``snr_dbs``, else a `ValueError` is raised before any
+            simulation. If ``filename`` is `None`, the new BLER curves are
+            appended to ``self.bler_table`` in the same way.
         :param batch_size: Batch size for Monte-Carlo BLER simulations
         :param max_mc_iter: Maximum number of Monte-Carlo iterations per SNR
             point
@@ -1091,19 +1211,59 @@ class PHYAbstraction(Block):
                 "'write_mode' must be either 'a' for appending to file or 'w' for rewriting"
             )
 
-        snr_dbs = to_list(snr_dbs)
-        cb_sizes = to_list(cb_sizes)
+        # Cast to Python types, which are JSON serializable
+        snr_dbs = [float(snr_db) for snr_db in to_list(snr_dbs)]
+        cb_sizes_int = []
+        for cbs in to_list(cb_sizes):
+            if int(cbs) != cbs:
+                raise ValueError("'cb_sizes' must contain integer values")
+            cb_sizes_int.append(int(cbs))
+        cb_sizes = cb_sizes_int
 
-        if (
-            (filename is not None)
-            and os.path.isfile(filename)
-            and (write_mode == "a")
-        ):
-            # Append to file
-            new_table = self.load_table(filename)
-        else:
+        # (category, table index, MCS) combinations to simulate
+        sim_keys = [
+            (int(category), int(table_index), int(mcs))
+            for category, sim_set_cat in sim_set["category"].items()
+            for table_index, sim_set_tab in sim_set_cat["index"].items()
+            for mcs in sim_set_tab["MCS"]
+        ]
+
+        if write_mode == "w":
             # (Re)write to file
             new_table = {"category": {}}
+        elif filename is not None:
+            # Append to file
+            if os.path.isfile(filename):
+                new_table = self.load_table(filename)
+            else:
+                new_table = {"category": {}}
+        else:
+            # Append to the internal table
+            new_table = {"category": {}}
+            for key in sim_keys:
+                entry = self._get_mcs_entry(self._bler_table, *key)
+                if entry is not None:
+                    self._set_mcs_entry(new_table, *key, copy.deepcopy(entry))
+
+        # New BLER curves can only be appended to an existing entry computed on
+        # the same SNR grid
+        for category, table_index, mcs in sim_keys:
+            entry = self._get_mcs_entry(new_table, category, table_index, mcs)
+            if (entry is not None) and not (
+                len(entry["SNR_db"]) == len(snr_dbs)
+                and np.allclose(entry["SNR_db"], snr_dbs, rtol=0, atol=1e-6)
+            ):
+                source = (
+                    f"file '{filename}'" if filename is not None
+                    else "self.bler_table"
+                )
+                raise ValueError(
+                    f"Cannot append to the BLER table of (category={category}, "
+                    f"index={table_index}, MCS={mcs}) in {source}: it was "
+                    f"computed on the SNR grid {entry['SNR_db']} [dB], which "
+                    f"differs from 'snr_dbs' {snr_dbs} [dB]. Use the same "
+                    f"'snr_dbs', or write_mode='w' to overwrite the table."
+                )
 
         # Total number of points to simulate
         n_sims_tot = len(cb_sizes) * sum(
@@ -1125,14 +1285,17 @@ class PHYAbstraction(Block):
         time_start = time.time()
 
         for category, sim_set_cat in sim_set["category"].items():
+            category = int(category)
             if category not in new_table["category"]:
                 new_table["category"][category] = {"index": {}}
 
             for table_index, sim_set_tab in sim_set_cat["index"].items():
+                table_index = int(table_index)
                 if table_index not in new_table["category"][category]["index"].keys():
                     new_table["category"][category]["index"][table_index] = {"MCS": {}}
 
                 for mcs in sim_set_tab["MCS"]:
+                    mcs = int(mcs)
                     # Compute modulation order and code-rate associated with the
                     # MCS index, table index and channel type
                     try:
@@ -1159,9 +1322,6 @@ class PHYAbstraction(Block):
                         x - 10 * np.log10(num_bits_per_symbol * coderate)
                         for x in snr_dbs
                     ]
-
-                    # N. successful simulations for the MCS
-                    n_sims_mcs = 0
 
                     for cbs in cb_sizes:
                         _log(
@@ -1192,26 +1352,24 @@ class PHYAbstraction(Block):
                                 device=self.device,
                             )
 
-                            n_sims_mcs += 1
-                            if n_sims_mcs == 1:
-                                # Initialize dictionary
-                                new_table["category"][category]["index"][table_index][
-                                    "MCS"
-                                ][mcs] = {"CBS": {}, "SNR_db": snr_dbs}
-
-                            # Record results in bler_table
-                            new_table["category"][category]["index"][table_index][
-                                "MCS"
-                            ][mcs]["CBS"][cbs] = {"BLER": bler.cpu().numpy().tolist()}
+                            # Record results in bler_table, next to the BLER
+                            # curves of other CBS values, if any
+                            table_mcs = new_table["category"][category]["index"][
+                                table_index
+                            ]["MCS"]
+                            if mcs not in table_mcs:
+                                table_mcs[mcs] = {"CBS": {}, "SNR_db": snr_dbs}
+                            table_mcs[mcs]["CBS"][cbs] = {
+                                "BLER": bler.cpu().numpy().tolist()
+                            }
 
                             # Write to JSON file
                             if filename is not None:
-                                with open(filename, "w", encoding="utf-8") as file:
-                                    json.dump(new_table, file, indent=6)
-                                    _log(
-                                        f"\nResults written in file "
-                                        f"{os.path.abspath(filename)}\n"
-                                    )
+                                self._write_table(new_table, filename)
+                                _log(
+                                    f"\nResults written in file "
+                                    f"{os.path.abspath(filename)}\n"
+                                )
 
                         except (ValueError, RuntimeError) as e:
                             _log(
@@ -1242,6 +1400,8 @@ class PHYAbstraction(Block):
         # Merge the newly computed table with self.bler_table
         self._bler_table.deep_update(new_table, stop_at_keys=("CBS", "SNR_db"))
         self.validate_bler_table()
+        # Interpolate the updated table
+        self._update_interpolation()
 
         # Append file name to the internal list of loaded BLER files
         if filename is not None:
