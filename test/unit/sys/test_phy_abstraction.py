@@ -4,13 +4,44 @@
 #
 """Unit tests for sionna.sys.phy_abstraction"""
 
+import json
+import os
+
 import numpy as np
 import pytest
 import torch
 
+import sionna.sys.phy_abstraction as phy_abstraction_module
 from sionna.phy import config
 from sionna.phy.utils import DeepUpdateDict, random_tensor_from_values
-from sionna.sys import PHYAbstraction
+from sionna.sys import InnerLoopLinkAdaptation, PHYAbstraction
+
+
+@pytest.fixture
+def fast_sim_ber(monkeypatch):
+    """Replaces the Monte-Carlo BLER simulation of ``new_bler_table`` by a
+    deterministic BLER curve, decreasing from 1 by a factor 10 per SNR point.
+    """
+
+    def _sim_ber(channel, ebno_dbs, *args, **kwargs):
+        num_snr = len(ebno_dbs)
+        bler = torch.logspace(0, -(num_snr - 1), num_snr, dtype=torch.float64)
+        return bler, bler
+
+    monkeypatch.setattr(phy_abstraction_module, "sim_ber", _sim_ber)
+
+
+def write_bler_table(filename, mcs_entries, category=0, table_index=1):
+    """Writes a BLER table file with the given entries
+    ``{mcs: {"SNR_db": [...], "CBS": {cbs: [BLER, ...]}}}``."""
+    table = {"category": {category: {"index": {table_index: {"MCS": {}}}}}}
+    for mcs, entry in mcs_entries.items():
+        table["category"][category]["index"][table_index]["MCS"][mcs] = {
+            "SNR_db": entry["SNR_db"],
+            "CBS": {cbs: {"BLER": bler} for cbs, bler in entry["CBS"].items()},
+        }
+    with open(filename, "w", encoding="utf-8") as file:
+        json.dump(table, file)
 
 
 class TestPHYAbstraction:
@@ -403,6 +434,336 @@ class TestPHYAbstraction:
         assert torch.isinf(tbler).item()
         assert harq.item() == 0
         assert num_decoded_bits.item() == 0
+
+    def test_new_bler_table_updates_interpolation(
+        self, device, fast_sim_ber, tmp_path
+    ):
+        """BLER lookups follow tables added by new_bler_table or the setter."""
+        snr_dbs = [-5.0, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0]
+        sim_set = {"category": {0: {"index": {1: {"MCS": [28]}}}}}
+        phy_abs = PHYAbstraction(device=device)
+        # No BLER data for MCS 28 in the default tables
+        assert torch.isinf(phy_abs.get_bler(28, 1, 0, 100, 1000.0)).item()
+
+        phy_abs.new_bler_table(
+            snr_dbs, [24, 2000], sim_set, verbose=False
+        )
+
+        # BLER at 5 dB, i.e., the third SNR point
+        bler = phy_abs.get_bler(28, 1, 0, 100, 10 ** 0.5)
+        assert bler.item() == pytest.approx(1e-2, rel=1e-3)
+        _, harq, _, tbler, _ = phy_abs(
+            torch.tensor([28], dtype=torch.int32, device=device),
+            sinr_eff=torch.tensor([1000.0], device=device),
+            num_allocated_re=torch.tensor(
+                [1000], dtype=torch.int32, device=device
+            ),
+        )
+        assert torch.isfinite(tbler).all()
+        assert harq.item() == 1
+        # ILLA can select MCS 28 at high SINR
+        illa = InnerLoopLinkAdaptation(phy_abs, bler_target=0.1, device=device)
+        mcs = illa(
+            sinr_eff=torch.tensor([1000.0], device=device),
+            num_allocated_re=torch.tensor(
+                [1000], dtype=torch.int32, device=device
+            ),
+            mcs_table_index=1,
+            mcs_category=0,
+        )
+        assert mcs.item() == 28
+
+        # Replacing the tables via the setter updates the interpolation, too
+        filename = str(tmp_path / "table.json")
+        blers = [1.0, 0.5, 0.2, 0.1, 5e-2, 2e-2, 1e-2, 5e-3]
+        write_bler_table(
+            filename,
+            {5: {"SNR_db": snr_dbs, "CBS": {24: blers, 2000: blers}}},
+        )
+        phy_abs.bler_table_filenames = filename
+        # [num_categories, num_tables, num_mcs, ...]
+        assert phy_abs.bler_table_interp.shape[:3] == (1, 1, 6)
+        assert phy_abs.snr_table_interp.shape[:3] == (1, 1, 6)
+        assert phy_abs.get_bler(5, 1, 0, 100, 10 ** 0.5).item() == (
+            pytest.approx(0.2, rel=1e-3)
+        )
+
+    def test_new_bler_table_numpy_inputs(self, device, fast_sim_ber, tmp_path):
+        """NumPy SNR values, CB sizes and MCS indices can be written to file."""
+        filename = str(tmp_path / "table.json")
+        phy_abs = PHYAbstraction(device=device)
+        phy_abs.new_bler_table(
+            np.linspace(-5, 30, 8, dtype=np.float32),
+            np.arange(24, 300, 100),
+            {"category": {0: {"index": {1: {"MCS": np.array([3])}}}}},
+            filename=filename,
+            verbose=False,
+        )
+        table = PHYAbstraction.load_table(filename)
+        entry = table["category"][0]["index"][1]["MCS"][3]
+        assert list(entry["CBS"]) == [24, 124, 224]
+        assert entry["SNR_db"] == pytest.approx(np.linspace(-5, 30, 8))
+
+        with pytest.raises(ValueError, match="cb_sizes"):
+            phy_abs.new_bler_table(
+                [0.0, 10.0],
+                [24.5],
+                {"category": {0: {"index": {1: {"MCS": [3]}}}}},
+                verbose=False,
+            )
+
+    def test_new_bler_table_failed_write_keeps_file(
+        self, device, fast_sim_ber, tmp_path, monkeypatch
+    ):
+        """A failure while writing leaves the existing table file intact."""
+        filename = str(tmp_path / "table.json")
+        sim_set = {"category": {0: {"index": {1: {"MCS": [3]}}}}}
+        phy_abs = PHYAbstraction(device=device)
+        phy_abs.new_bler_table(
+            [0.0, 10.0], [24], sim_set, filename=filename, verbose=False
+        )
+        with open(filename, encoding="utf-8") as file:
+            content = file.read()
+
+        def failing_dump(obj, fp, **kwargs):
+            fp.write('{"category": ')
+            raise TypeError("not JSON serializable")
+
+        monkeypatch.setattr(phy_abstraction_module.json, "dump", failing_dump)
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            phy_abs.new_bler_table(
+                [0.0, 10.0],
+                [100],
+                sim_set,
+                filename=filename,
+                write_mode="a",
+                verbose=False,
+            )
+        monkeypatch.undo()
+
+        with open(filename, encoding="utf-8") as file:
+            assert file.read() == content
+        assert os.listdir(tmp_path) == ["table.json"]
+
+    def test_new_bler_table_append_merges_cbs(
+        self, device, tmp_path, monkeypatch
+    ):
+        """Appending merges the BLER curves of an MCS across CBS values."""
+        sim_state = {"scale": 1.0, "num_calls": 0}
+
+        def _sim_ber(channel, ebno_dbs, *args, **kwargs):
+            sim_state["num_calls"] += 1
+            num_snr = len(ebno_dbs)
+            bler = sim_state["scale"] * torch.logspace(
+                0, -(num_snr - 1), num_snr, dtype=torch.float64
+            )
+            return bler, bler
+
+        monkeypatch.setattr(phy_abstraction_module, "sim_ber", _sim_ber)
+
+        def get_entry(table, mcs=3):
+            return table["category"][0]["index"][1]["MCS"][mcs]
+
+        snr_dbs = [0.0, 10.0, 20.0]
+        sim_set = {"category": {0: {"index": {1: {"MCS": [3]}}}}}
+        filename = str(tmp_path / "table.json")
+        phy_abs = PHYAbstraction(device=device)
+        phy_abs.new_bler_table(
+            snr_dbs, [24, 100], sim_set, filename=filename, verbose=False
+        )
+
+        # Same SNR grid: CBS 24 is kept, CBS 100 is replaced, CBS 200 and 300
+        # are added, both in the file and in the internal table
+        sim_state["scale"] = 0.5
+        phy_abs.new_bler_table(
+            snr_dbs,
+            [100, 200, 300],
+            sim_set,
+            filename=filename,
+            write_mode="a",
+            verbose=False,
+        )
+        entry_file = get_entry(PHYAbstraction.load_table(filename))
+        assert set(entry_file["CBS"]) == {24, 100, 200, 300}
+        assert entry_file["CBS"][24]["BLER"] == pytest.approx([1.0, 0.1, 0.01])
+        assert entry_file["CBS"][100]["BLER"] == pytest.approx(
+            [0.5, 0.05, 0.005]
+        )
+        assert get_entry(phy_abs.bler_table) == entry_file
+
+        # Different SNR grid: error before any simulation, file unchanged
+        with open(filename, encoding="utf-8") as file:
+            content = file.read()
+        num_calls = sim_state["num_calls"]
+        with pytest.raises(ValueError, match="SNR grid"):
+            phy_abs.new_bler_table(
+                [0.0, 5.0, 10.0],
+                [400],
+                sim_set,
+                filename=filename,
+                write_mode="a",
+                verbose=False,
+            )
+        assert sim_state["num_calls"] == num_calls
+        with open(filename, encoding="utf-8") as file:
+            assert file.read() == content
+        assert get_entry(phy_abs.bler_table) == entry_file
+
+        # Without file, the internal table is appended to in the same way
+        phy_abs.new_bler_table(
+            snr_dbs, [400], sim_set, write_mode="a", verbose=False
+        )
+        assert set(get_entry(phy_abs.bler_table)["CBS"]) == {
+            24, 100, 200, 300, 400
+        }
+        with pytest.raises(ValueError, match="SNR grid"):
+            phy_abs.new_bler_table(
+                [0.0, 5.0, 10.0], [500], sim_set, write_mode="a", verbose=False
+            )
+
+        # The internal table follows the appended file, also for an MCS of the
+        # default tables computed on a different SNR grid
+        phy_abs = PHYAbstraction(device=device)
+        default_entry = get_entry(phy_abs.bler_table, mcs=15)
+        assert default_entry["SNR_db"] != snr_dbs
+        filename_new = str(tmp_path / "table_new.json")
+        phy_abs.new_bler_table(
+            snr_dbs,
+            [24],
+            {"category": {0: {"index": {1: {"MCS": [15]}}}}},
+            filename=filename_new,
+            write_mode="a",
+            verbose=False,
+        )
+        assert get_entry(phy_abs.bler_table, mcs=15) == get_entry(
+            PHYAbstraction.load_table(filename_new), mcs=15
+        )
+
+    def test_new_bler_table_append_smaller_cbs(
+        self, device, fast_sim_ber, tmp_path
+    ):
+        """BLER curves are interpolated whatever the order of the CBS values."""
+        snr_dbs = [-5.0, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0]
+        filename = str(tmp_path / "table.json")
+        phy_abs = PHYAbstraction(device=device)
+        phy_abs.new_bler_table(
+            snr_dbs,
+            [100, 2000],
+            {"category": {0: {"index": {1: {"MCS": [3]}}}}},
+            filename=filename,
+            verbose=False,
+        )
+        # Append a CBS smaller than the existing ones
+        phy_abs.new_bler_table(
+            snr_dbs,
+            [24],
+            {"category": {0: {"index": {1: {"MCS": [3]}}}}},
+            filename=filename,
+            write_mode="a",
+            verbose=False,
+        )
+        # CB sizes in decreasing order
+        phy_abs.new_bler_table(
+            snr_dbs,
+            [2000, 100],
+            {"category": {0: {"index": {1: {"MCS": [4]}}}}},
+            filename=filename,
+            write_mode="a",
+            verbose=False,
+        )
+
+        # BLER at 5 dB, i.e., the third SNR point
+        phy_abs_loaded = PHYAbstraction(
+            load_bler_tables_from=filename, device=device
+        )
+        for phy in (phy_abs, phy_abs_loaded):
+            for mcs in (3, 4):
+                for cbs in (24, 500, 2000):
+                    bler = phy.get_bler(mcs, 1, 0, cbs, 10 ** 0.5)
+                    assert bler.item() == pytest.approx(1e-2, rel=1e-3)
+
+    def test_degenerate_bler_curve_is_skipped(self, device, tmp_path):
+        """A BLER curve that cannot be inverted only disables its SINR table."""
+        filename = str(tmp_path / "table.json")
+        snr_dbs = [-5.0, 0.0, 5.0, 10.0]
+        blers = [1.0, 0.5, 0.1, 1e-2]
+        write_bler_table(
+            filename,
+            {
+                3: {"SNR_db": snr_dbs, "CBS": {24: blers, 2000: blers}},
+                # Constant BLER: SINR is not a function of BLER
+                4: {"SNR_db": snr_dbs, "CBS": {24: [1.0] * 4, 2000: [1.0] * 4}},
+            },
+        )
+
+        with pytest.warns(RuntimeWarning, match="index 1, MCS 4"):
+            phy_abs = PHYAbstraction(
+                load_bler_tables_from=filename, device=device
+            )
+        phy_abs_setter = PHYAbstraction(device=device)
+        with pytest.warns(RuntimeWarning, match="index 1, MCS 4"):
+            phy_abs_setter.bler_table_filenames = filename
+
+        for phy in (phy_abs, phy_abs_setter):
+            # BLER at 5 dB, i.e., the third SNR point
+            assert phy.get_bler(3, 1, 0, 100, 10 ** 0.5).item() == (
+                pytest.approx(0.1, rel=1e-3)
+            )
+            assert phy.get_bler(4, 1, 0, 100, 10 ** 0.5).item() == (
+                pytest.approx(1.0)
+            )
+            # SINR at BLER 0.5, within the simulated CBS range
+            in_range = torch.as_tensor(phy._cbs_interp <= 2000, device=device)
+            idx = np.argmin(np.abs(phy._blers_interp - 0.5))
+            torch.testing.assert_close(
+                phy.snr_table_interp[0, 0, 3, in_range, idx],
+                torch.zeros(int(in_range.sum()), dtype=phy.dtype, device=device),
+            )
+            assert not torch.isfinite(phy.snr_table_interp[0, 0, 4]).any()
+
+    def test_single_cbs_table(self, device, tmp_path):
+        """An MCS with a single CBS is interpolated across SINR only."""
+        filename = str(tmp_path / "table.json")
+        snr_dbs = [-5.0, 0.0, 5.0, 10.0, 15.0]
+        blers = [1.0, 0.5, 0.1, 1e-2, 1e-3]
+        # BLER curve with repeated values at both ends
+        snr_dbs_flat = [-5.0, 0.0, 5.0, 10.0, 15.0, 20.0]
+        blers_flat = [1.0, 1.0, 0.5, 1e-2, 0.0, 0.0]
+        write_bler_table(
+            filename,
+            {
+                3: {"SNR_db": snr_dbs, "CBS": {100: blers}},
+                4: {"SNR_db": snr_dbs_flat, "CBS": {100: blers_flat}},
+            },
+        )
+
+        phy_abs = PHYAbstraction(load_bler_tables_from=filename, device=device)
+
+        for snr_db, bler_ref in zip(snr_dbs, blers):
+            for cbs in (24, 100, 8000):
+                bler = phy_abs.get_bler(3, 1, 0, cbs, 10 ** (snr_db / 10))
+                assert bler.item() == pytest.approx(bler_ref, rel=1e-3)
+
+        # The SINR table is finite within the BLER range and constant in CBS
+        snr_table = phy_abs.snr_table_interp[0, 0, 3]
+        in_range = (phy_abs._blers_interp >= 1e-3) & (phy_abs._blers_interp <= 1)
+        assert torch.isfinite(snr_table[:, in_range]).all()
+        torch.testing.assert_close(
+            snr_table[:, in_range],
+            snr_table[:1, in_range].expand(snr_table.shape[0], -1),
+        )
+
+        # With repeated BLER values, the SINR follows the decreasing part of
+        # the BLER curve, for all CBS values
+        snr_table = phy_abs.snr_table_interp[0, 0, 4].cpu().numpy()
+        for bler, snr_db_ref in [
+            (0.9, 1.0),
+            (0.5, 5.0),
+            (0.25, 5.0 + 0.25 / 0.49 * 5.0),
+            (0.0, 15.0),
+        ]:
+            idx = np.argmin(np.abs(phy_abs._blers_interp - bler))
+            np.testing.assert_allclose(snr_table[:, idx], snr_db_ref, atol=1e-3)
 
     def test_cbs_above_simulated_range_matches_boundary(self, device):
         """CBS above the largest simulated point uses the boundary curve."""
