@@ -6,7 +6,7 @@
 
 import numbers
 import warnings
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -14,6 +14,10 @@ from sionna._validation import check_instance, check_tensor_all
 from sionna.phy import PI, config, dtypes
 from sionna.phy.utils import expand_to_rank, sample_bernoulli
 from sionna.phy.utils.random import rand, randint
+
+# Number of bisection iterations used to drop UTs uniformly by area within a
+# sector of a hexagonal cell
+_NUM_BISECTION_ITER = 50
 
 __all__ = [
     "subcarrier_frequencies",
@@ -980,6 +984,102 @@ def wrap_angle_0_360(angle: torch.Tensor) -> torch.Tensor:
     return angle % 360.0
 
 
+def _sample_hexagon_half_sector(
+    shape: List[int],
+    apothem: torch.Tensor,
+    r_min2: torch.Tensor,
+    r_max2: Optional[torch.Tensor] = None,
+    dtype: Optional[torch.dtype] = None,
+    device: Optional[str] = None,
+    generator: Optional[torch.Generator] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    r"""Draws points uniformly at random, by area, within half a sector of a
+    hexagonal cell, at a distance from the cell center between
+    ``sqrt(r_min2)`` and ``sqrt(r_max2)``.
+
+    Half a sector is the triangle between the cell center and two adjacent
+    corners of the hexagon. At angle :math:`\alpha\in[-\pi/6, \pi/6]` from
+    the normal to the hexagon edge, its boundary is at distance
+    ``apothem / cos(alpha)`` from the cell center.
+
+    :param shape: Shape of the drawn points
+    :param apothem: Hexagon apothem, i.e., distance between its center and
+        any of its edges [m]
+    :param r_min2: Squared minimum distance from the cell center [m^2],
+        broadcastable to ``shape``. It must not exceed ``apothem**2``.
+    :param r_max2: Squared maximum distance from the cell center [m^2],
+        broadcastable to ``shape``. It must not be smaller than ``r_min2``.
+        If `None`, the distance is only limited by the hexagon.
+    :param dtype: Data type of the outputs
+    :param device: Device of the outputs
+    :param generator: Random number generator
+
+    :output alpha: [shape], `torch.float`.
+        Angle from the normal to the hexagon edge, within [-pi/6, pi/6]
+    :output distance: [shape], `torch.float`.
+        Distance from the cell center [m]
+    """
+    apothem2 = apothem.to(dtype) ** 2
+    # Squared hexagon radius, i.e., distance between its center and corners
+    radius2 = apothem2 * 4.0 / 3.0
+    r_min2 = r_min2.to(dtype)
+    if r_max2 is None:
+        r_max2 = radius2
+    else:
+        r_max2 = torch.minimum(r_max2.to(dtype), radius2)
+    r_min2, r_max2 = torch.broadcast_tensors(
+        r_min2 + torch.zeros(shape, dtype=dtype, device=device), r_max2
+    )
+
+    # By symmetry, |alpha| is drawn first. Below angle alpha_c, the region is
+    # bounded by the hexagon edge, and above it, by the circle of radius r_max.
+    alpha_c = torch.acos(torch.clamp(torch.sqrt(apothem2 / r_max2), max=1.0))
+    # Twice the area of the region with |alpha| below alpha_c, and above
+    area_1 = apothem2 * torch.tan(alpha_c) - r_min2 * alpha_c
+    area_2 = (r_max2 - r_min2) * (PI / 6 - alpha_c)
+    area = area_1 + area_2
+
+    # Draw |alpha| by inverting the area of the region below it
+    u_area = rand(shape, dtype=dtype, device=device, generator=generator)
+    area_target = u_area * area
+    # Above alpha_c, the area grows linearly with alpha
+    alpha_2 = alpha_c + (area_target - area_1) / torch.where(
+        r_max2 > r_min2, r_max2 - r_min2, torch.ones_like(r_max2)
+    )
+    # Below alpha_c, the area apothem2 * tan(alpha) - r_min2 * alpha is
+    # increasing in alpha, and is inverted via bisection
+    alpha_lo = torch.zeros_like(alpha_c)
+    alpha_hi = alpha_c
+    for _ in range(_NUM_BISECTION_ITER):
+        alpha_mid = (alpha_lo + alpha_hi) / 2
+        is_below = (
+            apothem2 * torch.tan(alpha_mid) - r_min2 * alpha_mid < area_target
+        )
+        alpha_lo = torch.where(is_below, alpha_mid, alpha_lo)
+        alpha_hi = torch.where(is_below, alpha_hi, alpha_mid)
+    alpha_1 = (alpha_lo + alpha_hi) / 2
+    alpha_abs = torch.where(area_target < area_1, alpha_1, alpha_2)
+    # If the region reduces to an arc of radius r_min, |alpha| is uniform
+    alpha_abs = torch.where(area > 0, alpha_abs, u_area * (PI / 6))
+    alpha_abs = torch.clamp(alpha_abs, min=0.0, max=PI / 6)
+
+    # Draw the squared distance uniformly between r_min**2 and the region
+    # boundary at angle alpha
+    r_hi2 = torch.minimum(r_max2, apothem2 / torch.cos(alpha_abs) ** 2)
+    distance2 = rand(
+        shape, dtype=dtype, device=device, generator=generator
+    ) * (r_hi2 - r_min2) + r_min2
+    distance = torch.sqrt(distance2)
+
+    # Random sign of alpha
+    sign = torch.where(
+        rand(shape, dtype=dtype, device=device, generator=generator) < 0.5,
+        -1.0,
+        1.0,
+    )
+    return sign * alpha_abs, distance
+
+
 def drop_uts_in_sector(
     batch_size: int,
     num_ut: int,
@@ -1046,43 +1146,19 @@ def drop_uts_in_sector(
     # Minimum squared distance between BS and UT on the X-Y plane
     r_min2 = d_min**2 - (bs_h - ut_h) ** 2
 
-    # Angles from (-pi/6, pi/6), covering half of the sector and denoted by
-    # alpha_half, are randomly sampled for all UTs.
-    # Then, the maximum distance of UTs from the BS, denoted by r_max,
-    # is computed for each angle.
-    # For each angle, UT positions are sampled such that their *squared* from
-    # the BS is uniformly sampled from the range (r_min**2, r_max**2)
-    # Each UT is then randomly and uniformly pushed to a half of the sector
-    # by adding either PI/6 or PI/2 to the angle alpha_half
-
-    # Sample angles for half of the sector (which half will be decided randomly)
+    # UTs are dropped uniformly by area within half of the sector, at angle
+    # alpha_half in (-pi/6, pi/6) from the normal to the cell edge. Each UT
+    # is then randomly and uniformly pushed to a half of the sector by adding
+    # either PI/6 or PI/2 to the angle alpha_half.
     generator = config.torch_rng(device)
-    alpha_half = (
-        rand(
-            (batch_size, num_ut),
-            dtype=dtype,
-            device=device,
-            generator=generator,
-        )
-        * (PI / 3.0)
-        - PI / 6.0
-    )
-
-    # Maximum distance (computed on the X-Y plane) from BS to a point in
-    # the sector, at each angle in alpha_half
-    r_max = r / torch.cos(alpha_half)
-
-    # To ensure the UT distribution is uniformly distributed across the
-    # sector, we sample positions such that their *squared* distance from
-    # the BS is uniformly distributed within (r_min**2, r_max**2)
-    uniform_samples = rand(
-        (batch_size, num_ut),
+    alpha_half, distance = _sample_hexagon_half_sector(
+        [batch_size, num_ut],
+        r,
+        r_min2,
         dtype=dtype,
         device=device,
         generator=generator,
     )
-    distance2 = r_min2 + uniform_samples * (r_max**2 - r_min2)
-    distance = torch.sqrt(distance2)
 
     # Randomly assign the UTs to one of the two halves of the sector
     side = sample_bernoulli(

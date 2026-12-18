@@ -6,6 +6,7 @@
 
 import math
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import torch
@@ -16,6 +17,9 @@ from sionna.phy.channel import tr38901
 from sionna.sys.topology import (
     HexGrid,
     IndoorFactoryTopology,
+    _tr38901_wrap_vectors,
+    convert_hex_coord,
+    gen_hexgrid_topology,
     gen_tr38901_indoor_factory_topology,
     gen_tr38901_indoor_office_topology,
     gen_tr38901_multicell_topology,
@@ -121,6 +125,267 @@ class TestHexagonalGrid:
             fresh_grid.mirror_cell_loc - point, dim=-1
         ).amin(dim=-1)
         torch.testing.assert_close(wraparound_dist, fresh_wraparound_dist)
+
+    @pytest.mark.parametrize("hex_radius", [0.7, 1.0, 3.3, 10.0])
+    def test_euclid_coordinates_round_to_closest_hexagon(
+        self, device, precision, hex_radius
+    ):
+        """Euclidean coordinates map to the hexagon with the closest center."""
+        dtype = torch.float32 if precision == "single" else torch.float64
+        offsets = torch.stack(
+            torch.meshgrid(
+                torch.arange(-6, 7), torch.arange(-6, 7), indexing="ij"
+            ),
+            dim=-1,
+        ).reshape(-1, 2).to(dtype=torch.int32, device=device)
+        centers = convert_hex_coord(
+            offsets, "offset2euclid", hex_radius=hex_radius,
+            precision=precision, device=device,
+        )
+
+        # Hexagon centers map back to their own coordinates
+        torch.testing.assert_close(
+            convert_hex_coord(
+                centers, "euclid2offset", hex_radius=hex_radius,
+                precision=precision, device=device,
+            ),
+            offsets,
+        )
+        torch.testing.assert_close(
+            convert_hex_coord(
+                centers, "euclid2axial", hex_radius=hex_radius,
+                precision=precision, device=device,
+            ),
+            convert_hex_coord(
+                offsets, "offset2axial", precision=precision, device=device
+            ),
+        )
+
+        # Other points map to the hexagon with the closest center
+        generator = torch.Generator(device="cpu").manual_seed(0)
+        points = (torch.rand(2000, 2, generator=generator) - 0.5) * 8 * hex_radius
+        points = points.to(dtype=dtype, device=device)
+        centers_out = convert_hex_coord(
+            convert_hex_coord(
+                points, "euclid2offset", hex_radius=hex_radius,
+                precision=precision, device=device,
+            ),
+            "offset2euclid", hex_radius=hex_radius,
+            precision=precision, device=device,
+        )
+        dist_out = torch.linalg.vector_norm(points - centers_out, dim=-1)
+        dist_min = torch.cdist(points, centers).amin(dim=-1)
+        assert torch.all(dist_out <= dist_min + 1e-4 * hex_radius)
+
+        # The grid is centered at the hexagon given by its Euclidean center
+        center = centers[offsets.tolist().index([1, 3])]
+        grid = HexGrid(
+            num_rings=1,
+            cell_radius=hex_radius,
+            center_loc=center.tolist(),
+            center_loc_type="euclid",
+            precision=precision,
+            device=device,
+        )
+        torch.testing.assert_close(grid.cell_loc[0, :2], center)
+
+    @pytest.mark.parametrize(
+        ("property_name", "value"),
+        [("cell_radius", 20.0), ("isd", 20.0 * math.sqrt(3.0)), ("isd", 24.0)],
+    )
+    def test_euclid_center_property_updates(
+        self, device, precision, property_name, value
+    ):
+        """With a Euclidean center, resizing the cells matches a fresh grid."""
+        kwargs = {
+            "num_rings": 2,
+            "cell_height": 2.0,
+            "center_loc": (30.0, 0.0),
+            "center_loc_type": "euclid",
+            "precision": precision,
+            "device": device,
+        }
+        grid = HexGrid(cell_radius=10.0, **kwargs)
+        torch.testing.assert_close(
+            grid.cell_loc[0, :2].cpu(),
+            torch.tensor([30.0, 0.0], dtype=grid.dtype),
+        )
+        setattr(grid, property_name, value)
+        fresh_grid = HexGrid(**{property_name: value}, **kwargs)
+
+        torch.testing.assert_close(grid.cell_loc, fresh_grid.cell_loc)
+        torch.testing.assert_close(
+            grid.mirror_cell_loc, fresh_grid.mirror_cell_loc
+        )
+        # The central cell contains the grid center
+        center_dist = torch.linalg.vector_norm(
+            grid.cell_loc[0, :2].cpu()
+            - torch.tensor([30.0, 0.0], dtype=grid.dtype)
+        )
+        assert center_dist <= grid.cell_radius.item() * (1 + 1e-5)
+
+    @pytest.mark.parametrize(
+        ("center_loc", "center_loc_type"),
+        [
+            ((0, 0), "offset"),
+            ((1, 0), "offset"),
+            ((1, -1), "axial"),
+            ((30.0, 0.0), "euclid"),
+        ],
+    )
+    def test_show_mirrors_matches_mirror_cell_loc(
+        self, device, center_loc, center_loc_type
+    ):
+        """Mirror grids are drawn at the mirror cell locations."""
+        plt.switch_backend("agg")
+        grid = HexGrid(
+            num_rings=1,
+            cell_radius=10.0,
+            center_loc=center_loc,
+            center_loc_type=center_loc_type,
+            precision="double",
+            device=device,
+        )
+        fig = grid.show(show_mirrors=True)
+        try:
+            # Mirror cells are drawn in red, as closed hexagons of 7 points
+            centers = np.array(
+                [
+                    np.asarray(line.get_xydata())[1:].mean(axis=0)
+                    for line in fig.gca().get_lines()
+                    if line.get_color() == "r"
+                    and len(line.get_xydata()) == 7
+                ]
+            )
+        finally:
+            plt.close(fig)
+
+        expected = grid.mirror_cell_loc[:, 1:, :2].reshape(-1, 2).cpu().numpy()
+        assert centers.shape == expected.shape
+        dist = np.linalg.norm(centers[:, None] - expected[None], axis=-1)
+        assert np.all(dist.min(axis=1) < 1e-6)
+        assert np.all(dist.min(axis=0) < 1e-6)
+
+    @pytest.mark.parametrize(
+        ("center_loc", "center_loc_type"),
+        [((30.0, 0.0), "euclid"), ((1, 0), "offset"), ((1, -1), "axial")],
+    )
+    @pytest.mark.parametrize(
+        ("property_name", "value"), [("cell_radius", 20.0), ("isd", 24.0)]
+    )
+    def test_cell_size_update_keeps_hexagon_references(
+        self, device, precision, center_loc, center_loc_type,
+        property_name, value,
+    ):
+        """Resizing the cells updates the existing Hexagon objects in place."""
+        kwargs = {
+            "num_rings": 2,
+            "center_loc": center_loc,
+            "center_loc_type": center_loc_type,
+            "precision": precision,
+            "device": device,
+        }
+        grid = HexGrid(cell_radius=10.0, **kwargs)
+        cells = dict(grid.grid)
+        setattr(grid, property_name, value)
+        fresh_grid = HexGrid(**{property_name: value}, **kwargs)
+
+        assert grid.grid.keys() == cells.keys()
+        for key, cell in cells.items():
+            assert grid.grid[key] is cell
+            fresh_cell = fresh_grid.grid[key]
+            torch.testing.assert_close(cell.radius, fresh_cell.radius)
+            for coord_type in ("offset", "axial", "euclid"):
+                torch.testing.assert_close(
+                    cell.coord_dict()[coord_type],
+                    fresh_cell.coord_dict()[coord_type],
+                )
+        torch.testing.assert_close(grid.cell_loc, fresh_grid.cell_loc)
+
+    def test_drop_uts_uniform_by_area(self, device, precision):
+        """UTs are dropped uniformly by area within the cells."""
+        grid = HexGrid(
+            num_rings=1, cell_radius=1.0, precision=precision, device=device
+        )
+        ut_loc, _, _ = grid(50, 40, 0.0)
+        # [num_ut, 2]
+        xy = (
+            ut_loc[..., :2] - grid.cell_loc[None, :, None, None, :2]
+        ).reshape(-1, 2).to(torch.float64)
+        dist = torch.linalg.vector_norm(xy, dim=-1)
+        assert torch.all(dist <= 1.0 + 1e-5)
+        # Angle from the normal to the closest cell edge, in [0, 30] degrees.
+        # Cell corners are at multiples of 60 degrees.
+        angle = torch.rad2deg(torch.atan2(xy[:, 1], xy[:, 0])) % 60.0
+        angle_from_normal = torch.abs(angle - 30.0)
+
+        # Fraction of the cell area within 15 degrees from an edge normal
+        frac = (angle_from_normal < 15.0).to(torch.float64).mean().item()
+        frac_expected = math.tan(math.pi / 12) / math.tan(math.pi / 6)
+        assert abs(frac - frac_expected) < 0.012
+
+        # Within the inscribed circle, the density along the edge normals
+        # equals the density towards the corners
+        in_circle = dist < 0.8
+        num_edge = torch.sum(in_circle & (angle_from_normal < 5.0)).item()
+        num_corner = torch.sum(in_circle & (angle_from_normal > 25.0)).item()
+        assert abs(num_edge / num_corner - 1.0) < 0.1
+
+    def test_drop_uts_3d_distance_range(self, device, precision):
+        """The 3D BS-UT distance is within range, for any UT height."""
+        min_dist, max_dist = 35.0, 40.0
+        grid = HexGrid(
+            num_rings=1,
+            isd=500.0,
+            cell_height=25.0,
+            precision=precision,
+            device=device,
+        )
+        ut_loc, _, _ = grid(
+            4, 50, min_dist, max_bs_ut_dist=max_dist,
+            min_ut_height=1.5, max_ut_height=22.5,
+        )
+        dist = torch.linalg.vector_norm(
+            ut_loc - grid.cell_loc[None, :, None, None, :], dim=-1
+        )
+        assert torch.all(dist >= min_dist - 1e-3)
+        assert torch.all(dist <= max_dist + 1e-3)
+        assert ut_loc[..., 2].min() < 3.0
+        assert ut_loc[..., 2].max() > 21.0
+
+        # Same via gen_hexgrid_topology, with UMa defaults
+        num_ut_per_sector = 20
+        ut_loc, bs_loc, *_ = gen_hexgrid_topology(
+            batch_size=2,
+            num_rings=1,
+            num_ut_per_sector=num_ut_per_sector,
+            scenario="uma",
+            max_bs_ut_dist=max_dist,
+            max_ut_height=22.5,
+            precision=precision,
+            device=device,
+        )
+        cell = torch.arange(ut_loc.shape[1], device=device) // (
+            3 * num_ut_per_sector
+        )
+        dist = torch.linalg.vector_norm(ut_loc - bs_loc[:, 3 * cell], dim=-1)
+        assert torch.all(dist >= min_dist - 1e-3)
+        assert torch.all(dist <= max_dist + 1e-3)
+
+    def test_drop_uts_unsatisfiable_max_distance_raises(self, device):
+        """A maximum distance below the height difference raises an error."""
+        grid = HexGrid(num_rings=1, isd=500.0, cell_height=25.0, device=device)
+        with pytest.raises(ValueError, match="max_bs_ut_dist"):
+            grid(
+                2, 5, 10.0, max_bs_ut_dist=20.0,
+                min_ut_height=1.5, max_ut_height=1.5,
+            )
+
+    def test_drop_uts_negative_min_distance_raises(self, device):
+        """A negative minimum BS-UT distance raises an error."""
+        grid = HexGrid(num_rings=1, isd=500.0, cell_height=25.0, device=device)
+        with pytest.raises(ValueError, match="min_bs_ut_dist"):
+            grid(2, 5, -30.0, min_ut_height=1.5, max_ut_height=1.5)
 
     def test_drop_uts(self, device, precision):
         """Validate UT locations from call method."""
@@ -335,6 +600,53 @@ class TestTR38901MulticellTopology:
         expected = torch.arange(19, dtype=torch.int64, device=device)
         expected = expected.repeat_interleave(3)
         torch.testing.assert_close(bs_site_ids, expected)
+
+    @pytest.mark.parametrize("num_rings", [1, 2])
+    def test_wraparound_on_site_lattice(self, device, precision, num_rings):
+        """Wraparound translations map sites onto the site lattice."""
+        isd = 200.0
+        num_ut_per_sector = 2
+        topology, site_positions = gen_tr38901_multicell_topology(
+            "umi",
+            batch_size=2,
+            num_ut_per_sector=num_ut_per_sector,
+            carrier_frequency=3.5e9,
+            num_rings=num_rings,
+            return_site_positions=True,
+            precision=precision,
+            device=device,
+        )
+        bs_virtual_loc = topology[7]
+        num_sites = site_positions.shape[0]
+        num_ut = bs_virtual_loc.shape[2]
+
+        # Virtual BS locations are integer combinations of the lattice basis
+        # (isd, 0) and (isd / 2, isd * sqrt(3) / 2)
+        xy = bs_virtual_loc[..., :2].to(torch.float64)
+        coeff_2 = xy[..., 1] / (isd * math.sqrt(3.0) / 2)
+        coeff_1 = xy[..., 0] / isd - coeff_2 / 2
+        for coeff in (coeff_1, coeff_2):
+            assert torch.all(torch.abs(coeff - torch.round(coeff)) < 1e-4)
+
+        # The home site of each UT is not translated
+        home = torch.arange(num_ut, device=device) // (3 * num_ut_per_sector)
+        home_virtual_loc = bs_virtual_loc[:, 3 * home, torch.arange(num_ut), :2]
+        torch.testing.assert_close(
+            home_virtual_loc, site_positions[home].expand_as(home_virtual_loc)
+        )
+
+        # Each site has 6 neighbors at distance isd, wraparound images included
+        wrap_vectors = _tr38901_wrap_vectors(
+            num_rings, isd, torch.float64, "cpu"
+        )
+        sites = site_positions.to(device="cpu", dtype=torch.float64)
+        images = (sites[None] + wrap_vectors[:, None]).reshape(-1, 2)
+        dist = torch.cdist(sites, images)
+        dist = torch.sort(dist, dim=-1).values
+        torch.testing.assert_close(
+            dist[:, 1:7], torch.full((num_sites, 6), isd, dtype=torch.float64)
+        )
+        assert torch.all(dist[:, 7] > 1.5 * isd)
 
     def test_seed_reproducibility(self, device, precision):
         arguments = {

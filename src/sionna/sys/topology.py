@@ -13,7 +13,11 @@ import torch
 
 from sionna._validation import check_tensor
 from sionna.phy import PI, Block, Object, config, dtypes
-from sionna.phy.channel.utils import random_ut_properties, set_3gpp_scenario_parameters
+from sionna.phy.channel.utils import (
+    _sample_hexagon_half_sector,
+    random_ut_properties,
+    set_3gpp_scenario_parameters,
+)
 from sionna.phy.config import Precision
 from sionna.phy.utils import flatten_dims, insert_dims, rand, sample_bernoulli
 
@@ -63,7 +67,8 @@ def convert_hex_coord(
     of the types {"offset", "axial", "euclid"}.
 
     :param coord: Coordinates of the center of a hexagon contained in a
-        hexagonal grid with shape [..., 2]
+        hexagonal grid with shape [..., 2]. For the conversions from 'euclid',
+        the hexagon whose center is closest to ``coord`` is considered.
     :param conversion_type: Type of coordinate conversion. One of
         'offset2euclid', 'euclid2offset', 'euclid2axial', 'offset2axial',
         'axial2offset', 'axial2euclid'.
@@ -149,12 +154,29 @@ def convert_hex_coord(
             raise ValueError("hex_radius must be specified for 'euclid2offset'")
         x, y = coord[..., 0], coord[..., 1]
         dist_x, dist_y = inter_center_distance()
-        col = x / dist_x
-        # Use float modulo (matching TF behavior) before casting to int
-        row = (y - (col % 2) * dist_y / 2) / dist_y
-        col = col.to(torch.int32)
-        row = row.to(torch.int32)
-        coord_out = torch.stack([col, row], dim=-1)
+        # Fractional axial coordinates (q, r), such that
+        # x = q * dist_x and y = (r + q / 2) * dist_y
+        q = x / dist_x
+        r = y / dist_y - q / 2
+        # Round to the hexagon with the closest center via cube coordinates
+        # (q, r, s), with q + r + s = 0: the coordinate with the largest
+        # rounding error is recomputed from the other two
+        s = -q - r
+        q_round, r_round, s_round = torch.round(q), torch.round(r), torch.round(s)
+        q_err = torch.abs(q_round - q)
+        r_err = torch.abs(r_round - r)
+        s_err = torch.abs(s_round - s)
+        fix_q = (q_err > r_err) & (q_err > s_err)
+        fix_r = (~fix_q) & (r_err > s_err)
+        q_round = torch.where(fix_q, -r_round - s_round, q_round)
+        r_round = torch.where(fix_r, -q_round - s_round, r_round)
+        coord_axial = torch.stack([q_round, r_round], dim=-1).to(torch.int32)
+        coord_out = convert_hex_coord(
+            coord_axial,
+            conversion_type="axial2offset",
+            precision=precision,
+            device=device,
+        )
 
     elif conversion_type == "euclid2axial":
         if hex_radius is None:
@@ -481,17 +503,23 @@ class HexGrid(Block):
     :input num_ut_per_sector: `int`.
         Number of users to sample per sector and per batch.
     :input min_bs_ut_dist: `float`.
-        Minimum distance between a base station (BS) and a user [m].
+        Minimum 3D distance between a base station (BS) and a user [m].
+        It must be non-negative.
     :input max_bs_ut_dist: `float` | `None`.
-        Maximum distance between a base station (BS) and a user [m]. If
-        `None`, it defaults to ``cell_radius``.
+        Maximum 3D distance between a base station (BS) and a user [m]. If
+        `None`, it defaults to ``cell_radius``. It must not be smaller
+        than the largest height difference between the BS and the users,
+        else a `ValueError` is raised.
     :input min_ut_height: `float`.
         Minimum user height [m]. Defaults to 0.
     :input max_ut_height: `float`.
         Maximum user height [m]. Defaults to 0.
 
     :output ut_loc: [batch_size, num_cells, num_sectors=3, num_ut_per_sector, 3], `torch.float`.
-        Location of users, dropped uniformly at random within each sector.
+        Location of users. The height of each user is drawn uniformly at
+        random. Its location on the X-Y plane is then drawn uniformly at
+        random, by area, within the part of the sector where the 3D distance
+        from the BS is between ``min_bs_ut_dist`` and ``max_bs_ut_dist``.
     :output mirror_cell_per_ut_loc: [batch_size, num_cells, num_sectors=3, num_ut_per_sector, num_cells, 3], `torch.float`.
         Coordinates of the artificial mirror cell centers, located
         at Euclidean distance ``wraparound_dist`` from each user.
@@ -629,11 +657,7 @@ class HexGrid(Block):
             raise ValueError("The cell radius must be positive")
         self._cell_radius = torch.tensor(value, dtype=self.dtype, device=self.device)
         self._isd = self._cell_radius * math.sqrt(3.0)
-        for _, cell in self._grid.items():
-            cell.radius = self._cell_radius.item()
-        if self._num_rings is not None:
-            self._get_mirror_displacements()
-            self._get_mirror_cell_loc()
+        self._update_grid()
 
     @property
     def isd(self) -> torch.Tensor:
@@ -646,11 +670,7 @@ class HexGrid(Block):
             raise ValueError("The inter-site distance must be positive")
         self._isd = torch.tensor(value, dtype=self.dtype, device=self.device)
         self._cell_radius = self._isd / math.sqrt(3.0)
-        for _, cell in self._grid.items():
-            cell.radius = self._cell_radius.item()
-        if self._num_rings is not None:
-            self._get_mirror_displacements()
-            self._get_mirror_cell_loc()
+        self._update_grid()
 
     @property
     def cell_height(self) -> torch.Tensor:
@@ -672,6 +692,29 @@ class HexGrid(Block):
         for each base cell (axis=0).
         """
         return self._mirror_cell_loc
+
+    def _update_grid(self) -> None:
+        """Recomputes the grid and its mirror cells after a change of the cell
+        size.
+
+        The grid is recomputed from ``center_loc``, which, if
+        ``center_loc_type`` is 'euclid', may correspond to different offset
+        coordinates than before. The existing
+        :class:`~sionna.sys.topology.Hexagon` objects are updated in place, such
+        that references to them remain valid.
+        """
+        if self._num_rings is None:
+            return
+        cells = self._grid
+        self._compute_grid()
+        if cells.keys() == self._grid.keys():
+            for key, cell in cells.items():
+                new_cell = self._grid[key]
+                cell.radius = new_cell.radius.item()
+                cell.coord_offset = new_cell.coord_offset
+            self._grid = cells
+        self._get_mirror_displacements()
+        self._get_mirror_cell_loc()
 
     def _get_mirror_cell_loc(self) -> None:
         """For each cell (axis=0), returns the coordinates (axis=2) of the
@@ -754,6 +797,10 @@ class HexGrid(Block):
         else:
             max_bs_ut_dist = torch.tensor(max_bs_ut_dist, dtype=self.dtype, device=self.device)
         check_tensor(
+            min_bs_ut_dist >= 0,
+            "min_bs_ut_dist must be non-negative",
+        )
+        check_tensor(
             min_bs_ut_dist <= max_bs_ut_dist,
             "min_bs_ut_dist must not exceed max_bs_ut_dist",
         )
@@ -778,18 +825,17 @@ class HexGrid(Block):
             torch.abs(cell_height - max_ut_height),
         )
 
-        # Force minimum BS-UT distance >= their height difference
-        min_bs_ut_dist = torch.maximum(min_bs_ut_dist, cell_ut_min_dist_z)
-
-        # Minimum squared distance between BS and UT on the X-Y plane
-        r_min2 = min_bs_ut_dist**2 - cell_ut_min_dist_z**2
-
-        # Maximum squared distance between BS and UT on the X-Y plane
-        r_max2 = max_bs_ut_dist**2 - cell_ut_max_dist_z**2
-
         # Check the consistency of input parameters
+        # UTs at any height must be able to satisfy the maximum BS-UT distance
         check_tensor(
-            torch.sqrt(r_min2) <= self._isd / 2,
+            max_bs_ut_dist >= cell_ut_max_dist_z,
+            "max_bs_ut_dist cannot be smaller than the largest height "
+            "difference between base stations and users",
+        )
+        # The minimum BS-UT distance on the X-Y plane is the largest for the
+        # smallest height difference
+        check_tensor(
+            min_bs_ut_dist**2 - cell_ut_min_dist_z**2 <= (self._isd / 2) ** 2,
             "The minimum BS-UT distance cannot be larger than half the "
             "inter-site distance",
         )
@@ -804,27 +850,33 @@ class HexGrid(Block):
 
         # Get generator for random numbers
         generator = None if torch.compiler.is_compiling() else self.torch_rng
+        shape = [batch_size, self.num_cells, 3, num_ut_per_sector]
 
-        # Random angles within half a sector, between [-pi/6; pi/6]
+        # UT heights
         # [batch_size, num_cells, 3, num_ut_per_sector]
-        alpha_half = rand(
-            [batch_size, self.num_cells, 3, num_ut_per_sector],
-            dtype=self.dtype, device=self.device, generator=generator,
-        ) * (PI / 3) - PI / 6
+        ut_height = rand(
+            shape, dtype=self.dtype, device=self.device, generator=generator
+        ) * (max_ut_height - min_ut_height) + min_ut_height
 
-        # Maximum distance (on the X-Y plane) from BS to a point in
-        # the sector, at each angle in alpha_half
-        r_max = self._isd.to(self.dtype) / (2 * torch.cos(alpha_half))
-        r_max = torch.minimum(r_max, torch.sqrt(r_max2))
+        # Range of squared BS-UT distances on the X-Y plane for each UT, such
+        # that the 3D distance is within [min_bs_ut_dist, max_bs_ut_dist]
+        # [batch_size, num_cells, 3, num_ut_per_sector]
+        dist_z2 = (cell_height - ut_height) ** 2
+        r_min2 = torch.clamp(min_bs_ut_dist**2 - dist_z2, min=0.0)
+        r_max2 = torch.maximum(max_bs_ut_dist**2 - dist_z2, r_min2)
 
-        # To ensure the UT distribution to be uniformly distributed across the
-        # sector, we sample positions such that their *squared* distance from
-        # the BS is uniformly distributed within (r_min**2, r_max**2)
-        distance2 = rand(
-            [batch_size, self.num_cells, 3, num_ut_per_sector],
-            dtype=self.dtype, device=self.device, generator=generator,
-        ) * (r_max**2 - r_min2) + r_min2
-        distance = torch.sqrt(distance2)
+        # Draw UT locations uniformly by area within half a sector, at a
+        # distance from the BS between r_min and r_max
+        # [batch_size, num_cells, 3, num_ut_per_sector]
+        alpha_half, distance = _sample_hexagon_half_sector(
+            shape,
+            self._isd.to(self.dtype) / 2,
+            r_min2,
+            r_max2,
+            dtype=self.dtype,
+            device=self.device,
+            generator=generator,
+        )
 
         # Randomly assign the UTs to one of the two halves of the sector
         side = sample_bernoulli(
@@ -854,11 +906,7 @@ class HexGrid(Block):
 
         # Add 3rd dimension
         # [batch_size, num_cells, 3, num_ut_per_sector, 3]
-        ut_loc_z = rand(
-            [*ut_loc.shape[:-1], 1],
-            dtype=self.dtype, device=self.device, generator=generator,
-        ) * (max_ut_height - min_ut_height) + min_ut_height
-        ut_loc = torch.cat([ut_loc, ut_loc_z], dim=-1)
+        ut_loc = torch.cat([ut_loc, ut_height.unsqueeze(-1)], dim=-1)
 
         # ------------ #
         # Wraparound   #
@@ -985,14 +1033,16 @@ class HexGrid(Block):
         if show_mirrors:
             for rr in range(6):
                 # Mirror spiral grid
+                # Mirror grids are translations of the base grid. Offset
+                # coordinates are not additive, hence Euclidean ones are used.
                 grid_mirror = HexGrid(
                     cell_radius=self._cell_radius.item(),
                     num_rings=self._num_rings,
                     center_loc=(
-                        (self._center_loc[:2] + self._mirror_displacements_offset[rr + 1][:2])
-                        .tolist()
-                    ),
-                    center_loc_type="offset",
+                        self._grid[0].coord_euclid
+                        + self._mirror_displacements_euclid[rr + 1]
+                    ).tolist(),
+                    center_loc_type="euclid",
                     precision=self.precision,
                     device=self.device,
                 )
@@ -1443,36 +1493,24 @@ def _tr38901_wrap_vectors(
 ) -> torch.Tensor:
     """Return wraparound translation vectors for the calibration layout."""
 
-    radius = isd / math.sqrt(3.0)
-    layer_num = num_rings + 1
-    if layer_num == 3:
-        values = [
-            [0.0, 0.0],
-            [0.5 * math.sqrt(3.0), 7.5],
-            [4.0 * math.sqrt(3.0), 3.0],
-            [3.5 * math.sqrt(3.0), -4.5],
-            [-0.5 * math.sqrt(3.0), -7.5],
-            [-4.0 * math.sqrt(3.0), -3.0],
-            [-3.5 * math.sqrt(3.0), 4.5],
-        ]
-        cluster = torch.tensor(values, dtype=dtype, device=device) * radius
-        vectors = torch.stack([-cluster[:, 1], cluster[:, 0]], dim=-1)
-    elif layer_num == 2:
-        values = [
-            [0.0, 0.0],
-            [3.0, 2.0 * math.sqrt(3.0)],
-            [4.5, -0.5 * math.sqrt(3.0)],
-            [1.5, -2.5 * math.sqrt(3.0)],
-            [-3.0, -2.0 * math.sqrt(3.0)],
-            [-4.5, 0.5 * math.sqrt(3.0)],
-            [-1.5, 2.5 * math.sqrt(3.0)],
-        ]
-        vectors = torch.tensor(values, dtype=dtype, device=device) * radius
-    elif layer_num == 1:
-        vectors = torch.zeros((1, 2), dtype=dtype, device=device)
-    else:
+    if num_rings == 0:
+        return torch.zeros((1, 2), dtype=dtype, device=device)
+    if num_rings not in (1, 2):
         raise ValueError("`num_rings` must be 0, 1, or 2")
-    return vectors
+
+    # Sites lie on the lattice i * a1 + j * a2, with a1 = (isd, 0) and
+    # a2 = (isd / 2, isd * sqrt(3) / 2). The cluster of sites within
+    # `num_rings` rings tiles the plane via translations by the lattice vector
+    # (i, j) = (num_rings + 1, num_rings) and its rotations by multiples of 60
+    # degrees, which map (i, j) to (-j, i + j)
+    coeffs = [(num_rings + 1, num_rings)]
+    for _ in range(5):
+        i, j = coeffs[-1]
+        coeffs.append((-j, i + j))
+    values = [[0.0, 0.0]] + [
+        [isd * (i + j / 2.0), isd * j * math.sqrt(3.0) / 2.0] for i, j in coeffs
+    ]
+    return torch.tensor(values, dtype=dtype, device=device)
 
 
 def _tr38901_drop_sector_ut_batch(
