@@ -10,7 +10,7 @@ from typing import List, Optional, Tuple
 
 import torch
 
-from sionna._validation import check_instance, check_tensor_all
+from sionna._validation import check_instance, check_tensor, check_tensor_all
 from sionna.phy import PI, config, dtypes
 from sionna.phy.utils import expand_to_rank, sample_bernoulli
 from sionna.phy.utils.random import rand, randint
@@ -1103,20 +1103,27 @@ def drop_uts_in_sector(
 
     :param batch_size: Batch size
     :param num_ut: Number of UTs to sample per batch example
-    :param min_bs_ut_dist: Minimum BS-UT distance [m]
+    :param min_bs_ut_dist: Minimum 2D BS-UT distance, i.e., on the X-Y
+        plane [m]. It must not exceed half the inter-site distance, else a
+        `ValueError` is raised. A negative value is treated as 0.
     :param isd: Inter-site distance, i.e., the distance between two adjacent
         base stations [m]
-    :param bs_height: BS height, i.e., distance between the BS and the X-Y
-        plane [m]. Defaults to 0.0.
-    :param ut_height: UT height, i.e., distance between the UT and the X-Y
-        plane [m]. Defaults to 0.0.
+    :param bs_height: Deprecated. BS height, i.e., distance between the BS
+        and the X-Y plane [m]. It is not used for the distance computation
+        and will be removed in a future version. If nonzero, a
+        `DeprecationWarning` is issued. Defaults to 0.0.
+    :param ut_height: Deprecated. UT height, i.e., distance between the UT
+        and the X-Y plane [m]. It is not used for the distance computation
+        and will be removed in a future version. If nonzero, a
+        `DeprecationWarning` is issued. Defaults to 0.0.
     :param precision: Precision used for internal calculations and outputs.
         If set to `None`, :attr:`~sionna.phy.config.Config.precision` is used.
     :param device: Device for computation. If `None`,
         :attr:`~sionna.phy.config.Config.device` is used.
 
     :output ut_loc: [batch_size, num_ut, 2], `torch.float`.
-        UT locations in the X-Y plane.
+        UT locations in the X-Y plane, at a 2D distance from the BS of at
+        least ``min_bs_ut_dist``.
     """
     if precision is None:
         dtype = config.dtype
@@ -1132,19 +1139,40 @@ def drop_uts_in_sector(
     else:
         d_min = min_bs_ut_dist.to(dtype=dtype, device=device)
 
-    bs_h = torch.tensor(bs_height, dtype=dtype, device=device)
-    ut_h = torch.tensor(ut_height, dtype=dtype, device=device)
-
-    # Force the minimum BS-UT distance >= their height difference
-    d_min = torch.maximum(d_min, torch.abs(bs_h - ut_h))
+    for name, height in (("bs_height", bs_height), ("ut_height", ut_height)):
+        # Tensor values are not inspected under torch.compile, to avoid
+        # data-dependent branching
+        if isinstance(height, torch.Tensor):
+            is_set = (not torch.compiler.is_compiling()) and bool(
+                torch.any(height != 0)
+            )
+        else:
+            is_set = height != 0
+        if is_set:
+            warnings.warn(
+                f"'{name}' is not used for the computation of the BS-UT "
+                "distance, which is a 2D distance, and will be removed in a "
+                "future version",
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
     if not isinstance(isd, torch.Tensor):
         r = torch.tensor(isd * 0.5, dtype=dtype, device=device)
     else:
         r = (isd * 0.5).to(dtype=dtype, device=device)
 
-    # Minimum squared distance between BS and UT on the X-Y plane
-    r_min2 = d_min**2 - (bs_h - ut_h) ** 2
+    # The minimum distance is reached along the normal to the cell edge, at
+    # distance isd / 2 from the BS
+    check_tensor(
+        d_min <= r,
+        "The minimum BS-UT distance cannot be larger than half the "
+        "inter-site distance",
+    )
+
+    # Minimum squared distance between BS and UT on the X-Y plane. A negative
+    # minimum distance is treated as 0.
+    r_min2 = torch.clamp(d_min, min=0.0) ** 2
 
     # UTs are dropped uniformly by area within half of the sector, at angle
     # alpha_half in (-pi/6, pi/6) from the normal to the cell edge. Each UT
@@ -1206,13 +1234,16 @@ def set_3gpp_scenario_parameters(
     then a parameter valid according to the chosen scenario is returned
     (see :cite:p:`TR38901V1920`).
     The default minimum BS-UT distances for the UMi and UMa scenarios,
-    including their calibration variants, are 10 m and 35 m, respectively,
-    as specified in Table 7.8-1 of :cite:p:`TR38901V160100`.
+    including their calibration variants, are 10 m and 35 m, respectively.
+    They are 2D distances, i.e., on the X-Y plane, as specified in
+    Table 7.2-1 of :cite:p:`TR38901V160100` and in Table 6-1 of
+    :cite:p:`TR36873V1270`, to which Table 7.8-1 of
+    :cite:p:`TR38901V160100` refers for UT dropping.
 
     :param scenario: System level model scenario. One of ``"uma"``,
         ``"umi"``, ``"rma"``, ``"uma-calibration"``, or
         ``"umi-calibration"``.
-    :param min_bs_ut_dist: Minimum BS-UT distance [m]
+    :param min_bs_ut_dist: Minimum 2D BS-UT distance [m]
     :param isd: Inter-site distance [m]
     :param bs_height: BS elevation [m]
     :param min_ut_height: Minimum UT elevation [m]
@@ -1230,7 +1261,7 @@ def set_3gpp_scenario_parameters(
         :attr:`~sionna.phy.config.Config.device` is used.
 
     :output min_bs_ut_dist: `torch.float`.
-        Minimum BS-UT distance [m].
+        Minimum 2D BS-UT distance [m].
 
     :output isd: `torch.float`.
         Inter-site distance [m].

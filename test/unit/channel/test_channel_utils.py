@@ -5,6 +5,8 @@
 """Unit tests for channel utility functions"""
 
 import math
+import warnings
+
 import numpy as np
 import pytest
 import torch
@@ -331,6 +333,36 @@ class TestDropUtsInSector:
         assert torch.all(
             distances >= min_bs_ut_dist - 0.1
         )  # Small tolerance for numerical errors
+
+    def test_min_distance_above_half_isd_raises(self, device):
+        """A minimum distance above half the inter-site distance raises."""
+        for min_bs_ut_dist in (51.0, 55.0, 60.0):
+            with pytest.raises(ValueError, match="half the inter-site distance"):
+                drop_uts_in_sector(2, 10, min_bs_ut_dist, 100.0, device=device)
+        with pytest.raises(ValueError, match="half the inter-site distance"):
+            gen_single_sector_topology(
+                2, 10, "uma", min_bs_ut_dist=55.0, isd=100.0, device=device
+            )
+
+    def test_min_distance_is_2d_and_heights_are_deprecated(self, device):
+        """The minimum distance is 2D, whatever the deprecated heights."""
+        min_bs_ut_dist = 35.0
+        with pytest.warns(DeprecationWarning) as record:
+            ut_loc = drop_uts_in_sector(
+                100, 50, min_bs_ut_dist, 500.0,
+                bs_height=25.0, ut_height=1.5, device=device,
+            )
+        messages = [str(warning.message) for warning in record]
+        assert any("'bs_height'" in message for message in messages)
+        assert any("'ut_height'" in message for message in messages)
+        dist = torch.linalg.vector_norm(ut_loc, dim=-1)
+        assert torch.all(dist >= min_bs_ut_dist - 1e-3)
+
+        # No warning with the default heights
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            drop_uts_in_sector(2, 5, min_bs_ut_dist, 500.0, device=device)
+            gen_single_sector_topology(2, 5, "uma", device=device)
 
     def test_uniform_by_area(self, device):
         """UTs are dropped uniformly by area within the sector."""
