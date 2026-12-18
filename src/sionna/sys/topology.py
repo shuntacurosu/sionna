@@ -503,13 +503,14 @@ class HexGrid(Block):
     :input num_ut_per_sector: `int`.
         Number of users to sample per sector and per batch.
     :input min_bs_ut_dist: `float`.
-        Minimum 3D distance between a base station (BS) and a user [m].
-        It must be non-negative.
+        Minimum 2D distance, i.e., on the X-Y plane, between a base station
+        (BS) and a user [m]. It must be non-negative and must not exceed half
+        the inter-site distance, else a `ValueError` is raised.
     :input max_bs_ut_dist: `float` | `None`.
-        Maximum 3D distance between a base station (BS) and a user [m]. If
-        `None`, it defaults to ``cell_radius``. It must not be smaller
-        than the largest height difference between the BS and the users,
-        else a `ValueError` is raised.
+        Maximum 2D distance, i.e., on the X-Y plane, between a base station
+        (BS) and a user [m]. If `None`, it defaults to ``cell_radius``,
+        i.e., users can be anywhere in the sector. It must not be smaller
+        than ``min_bs_ut_dist``, else a `ValueError` is raised.
     :input min_ut_height: `float`.
         Minimum user height [m]. Defaults to 0.
     :input max_ut_height: `float`.
@@ -517,9 +518,9 @@ class HexGrid(Block):
 
     :output ut_loc: [batch_size, num_cells, num_sectors=3, num_ut_per_sector, 3], `torch.float`.
         Location of users. The height of each user is drawn uniformly at
-        random. Its location on the X-Y plane is then drawn uniformly at
-        random, by area, within the part of the sector where the 3D distance
-        from the BS is between ``min_bs_ut_dist`` and ``max_bs_ut_dist``.
+        random. Its location on the X-Y plane is drawn uniformly at random, by
+        area, within the part of the sector where the 2D distance from the BS
+        is between ``min_bs_ut_dist`` and ``max_bs_ut_dist``.
     :output mirror_cell_per_ut_loc: [batch_size, num_cells, num_sectors=3, num_ut_per_sector, num_cells, 3], `torch.float`.
         Coordinates of the artificial mirror cell centers, located
         at Euclidean distance ``wraparound_dist`` from each user.
@@ -805,37 +806,10 @@ class HexGrid(Block):
             "min_bs_ut_dist must not exceed max_bs_ut_dist",
         )
 
-        # Minimum cell-UT vertical distance
-        cell_height = self._cell_height
-        height_within_range = (
-            (max_ut_height >= cell_height) & (cell_height >= min_ut_height)
-        )
-        cell_ut_min_dist_z = torch.where(
-            height_within_range,
-            torch.zeros((), dtype=self.dtype, device=self.device),
-            torch.minimum(
-                torch.abs(cell_height - min_ut_height),
-                torch.abs(cell_height - max_ut_height),
-            ),
-        )
-
-        # Maximum cell-UT vertical distance
-        cell_ut_max_dist_z = torch.maximum(
-            torch.abs(cell_height - min_ut_height),
-            torch.abs(cell_height - max_ut_height),
-        )
-
-        # Check the consistency of input parameters
-        # UTs at any height must be able to satisfy the maximum BS-UT distance
+        # Within the sector, the distance from the BS is at least min_bs_ut_dist
+        # along the normal to the cell edge, at distance isd / 2 from the BS
         check_tensor(
-            max_bs_ut_dist >= cell_ut_max_dist_z,
-            "max_bs_ut_dist cannot be smaller than the largest height "
-            "difference between base stations and users",
-        )
-        # The minimum BS-UT distance on the X-Y plane is the largest for the
-        # smallest height difference
-        check_tensor(
-            min_bs_ut_dist**2 - cell_ut_min_dist_z**2 <= (self._isd / 2) ** 2,
+            min_bs_ut_dist <= self._isd / 2,
             "The minimum BS-UT distance cannot be larger than half the "
             "inter-site distance",
         )
@@ -858,21 +832,15 @@ class HexGrid(Block):
             shape, dtype=self.dtype, device=self.device, generator=generator
         ) * (max_ut_height - min_ut_height) + min_ut_height
 
-        # Range of squared BS-UT distances on the X-Y plane for each UT, such
-        # that the 3D distance is within [min_bs_ut_dist, max_bs_ut_dist]
-        # [batch_size, num_cells, 3, num_ut_per_sector]
-        dist_z2 = (cell_height - ut_height) ** 2
-        r_min2 = torch.clamp(min_bs_ut_dist**2 - dist_z2, min=0.0)
-        r_max2 = torch.maximum(max_bs_ut_dist**2 - dist_z2, r_min2)
-
         # Draw UT locations uniformly by area within half a sector, at a
-        # distance from the BS between r_min and r_max
+        # distance from the BS on the X-Y plane between min_bs_ut_dist and
+        # max_bs_ut_dist
         # [batch_size, num_cells, 3, num_ut_per_sector]
         alpha_half, distance = _sample_hexagon_half_sector(
             shape,
             self._isd.to(self.dtype) / 2,
-            r_min2,
-            r_max2,
+            min_bs_ut_dist**2,
+            max_bs_ut_dist**2,
             dtype=self.dtype,
             device=self.device,
             generator=generator,
@@ -1184,8 +1152,14 @@ def gen_hexgrid_topology(
     :param num_ut_per_sector: Number of UTs to sample per sector and per batch
     :param scenario: System level model scenario. One of "uma", "umi", "rma",
         "uma-calibration", "umi-calibration".
-    :param min_bs_ut_dist: Minimum BS-UT distance [m]
-    :param max_bs_ut_dist: Maximum BS-UT distance [m]
+    :param min_bs_ut_dist: Minimum 2D BS-UT distance, i.e., on the X-Y
+        plane [m]. If `None`, the scenario default is used, i.e., 10 m for
+        UMi and 35 m for UMa, as specified in Table 7.2-1 of
+        :cite:p:`TR38901V160100` and in Table 6-1 of :cite:p:`TR36873V1270`,
+        to which Table 7.8-1 of :cite:p:`TR38901V160100` refers for UT
+        dropping. See :func:`~sionna.phy.channel.set_3gpp_scenario_parameters`.
+    :param max_bs_ut_dist: Maximum 2D BS-UT distance, i.e., on the X-Y
+        plane [m]. If `None`, users can be anywhere in the sector.
     :param isd: Inter-site distance [m]
     :param bs_height: BS elevation [m]
     :param min_ut_height: Minimum UT elevation [m]

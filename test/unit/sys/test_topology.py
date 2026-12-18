@@ -331,9 +331,8 @@ class TestHexagonalGrid:
         num_corner = torch.sum(in_circle & (angle_from_normal > 25.0)).item()
         assert abs(num_edge / num_corner - 1.0) < 0.1
 
-    def test_drop_uts_3d_distance_range(self, device, precision):
-        """The 3D BS-UT distance is within range, for any UT height."""
-        min_dist, max_dist = 35.0, 40.0
+    def test_drop_uts_2d_distance_range(self, device, precision):
+        """The 2D BS-UT distance is within range, for any UT height."""
         grid = HexGrid(
             num_rings=1,
             isd=500.0,
@@ -341,51 +340,69 @@ class TestHexagonalGrid:
             precision=precision,
             device=device,
         )
-        ut_loc, _, _ = grid(
-            4, 50, min_dist, max_bs_ut_dist=max_dist,
-            min_ut_height=1.5, max_ut_height=22.5,
-        )
-        dist = torch.linalg.vector_norm(
-            ut_loc - grid.cell_loc[None, :, None, None, :], dim=-1
-        )
-        assert torch.all(dist >= min_dist - 1e-3)
-        assert torch.all(dist <= max_dist + 1e-3)
-        assert ut_loc[..., 2].min() < 3.0
-        assert ut_loc[..., 2].max() > 21.0
+        for min_dist, max_dist, min_ut_height, max_ut_height in [
+            (35.0, 40.0, 1.5, 22.5),
+            # Maximum distance below the BS-UT height difference
+            (10.0, 20.0, 1.5, 1.5),
+        ]:
+            ut_loc, _, _ = grid(
+                4, 50, min_dist, max_bs_ut_dist=max_dist,
+                min_ut_height=min_ut_height, max_ut_height=max_ut_height,
+            )
+            dist_2d = torch.linalg.vector_norm(
+                ut_loc[..., :2] - grid.cell_loc[None, :, None, None, :2],
+                dim=-1,
+            )
+            assert torch.all(dist_2d >= min_dist - 1e-3)
+            assert torch.all(dist_2d <= max_dist + 1e-3)
+            assert torch.all(ut_loc[..., 2] >= min_ut_height - 1e-5)
+            assert torch.all(ut_loc[..., 2] <= max_ut_height + 1e-5)
 
-        # Same via gen_hexgrid_topology, with UMa defaults
-        num_ut_per_sector = 20
+    @pytest.mark.parametrize(
+        ("scenario", "min_dist"), [("uma", 35.0), ("umi", 10.0)]
+    )
+    def test_gen_hexgrid_topology_min_2d_distance(
+        self, device, precision, scenario, min_dist
+    ):
+        """UTs are dropped beyond the 3GPP minimum 2D BS-UT distance."""
+        num_ut_per_sector = 50
         ut_loc, bs_loc, *_ = gen_hexgrid_topology(
-            batch_size=2,
+            batch_size=4,
             num_rings=1,
             num_ut_per_sector=num_ut_per_sector,
-            scenario="uma",
-            max_bs_ut_dist=max_dist,
-            max_ut_height=22.5,
+            scenario=scenario,
             precision=precision,
             device=device,
         )
+        # BSs are above UTs
+        assert torch.all(bs_loc[..., 2].amin() > ut_loc[..., 2].amax())
         cell = torch.arange(ut_loc.shape[1], device=device) // (
             3 * num_ut_per_sector
         )
-        dist = torch.linalg.vector_norm(ut_loc - bs_loc[:, 3 * cell], dim=-1)
-        assert torch.all(dist >= min_dist - 1e-3)
-        assert torch.all(dist <= max_dist + 1e-3)
+        dist_2d = torch.linalg.vector_norm(
+            ut_loc[..., :2] - bs_loc[:, 3 * cell, :2], dim=-1
+        )
+        assert torch.all(dist_2d >= min_dist - 1e-3)
 
-    def test_drop_uts_unsatisfiable_max_distance_raises(self, device):
-        """A maximum distance below the height difference raises an error."""
+    @pytest.mark.parametrize(
+        ("min_dist", "max_dist", "match"),
+        [
+            (30.0, 20.0, "must not exceed max_bs_ut_dist"),
+            # Just above half the inter-site distance
+            (251.0, None, "half the inter-site distance"),
+            (-30.0, None, "non-negative"),
+        ],
+    )
+    def test_drop_uts_invalid_distance_range_raises(
+        self, device, min_dist, max_dist, match
+    ):
+        """Unsatisfiable BS-UT distance ranges raise an error."""
         grid = HexGrid(num_rings=1, isd=500.0, cell_height=25.0, device=device)
-        with pytest.raises(ValueError, match="max_bs_ut_dist"):
+        with pytest.raises(ValueError, match=match):
             grid(
-                2, 5, 10.0, max_bs_ut_dist=20.0,
+                2, 5, min_dist, max_bs_ut_dist=max_dist,
                 min_ut_height=1.5, max_ut_height=1.5,
             )
-
-    def test_drop_uts_negative_min_distance_raises(self, device):
-        """A negative minimum BS-UT distance raises an error."""
-        grid = HexGrid(num_rings=1, isd=500.0, cell_height=25.0, device=device)
-        with pytest.raises(ValueError, match="min_bs_ut_dist"):
-            grid(2, 5, -30.0, min_ut_height=1.5, max_ut_height=1.5)
 
     def test_drop_uts(self, device, precision):
         """Validate UT locations from call method."""
@@ -431,9 +448,6 @@ class TestHexagonalGrid:
 
             for cell in range(grid.num_cells):
                 for ut in range(ut_loc.shape[1]):
-                    ut_cell_dist_3d = np.linalg.norm(
-                        cell_loc[cell, :] - ut_loc[cell, ut, :]
-                    )
                     ut_cell_dist_2d = np.linalg.norm(
                         cell_loc[cell, :2] - ut_loc[cell, ut, :2]
                     )
@@ -443,14 +457,14 @@ class TestHexagonalGrid:
                         "2D distance exceeds ISD / sqrt(3)"
                     )
 
-                    # 3D UT-cell center distance must be >= min_bs_ut_dist
-                    assert ut_cell_dist_3d >= min_bs_ut_dist_vec[ii], (
-                        "3D distance is less than min_bs_ut_dist"
+                    # 2D UT-cell center distance must be >= min_bs_ut_dist
+                    assert ut_cell_dist_2d >= min_bs_ut_dist_vec[ii] - 1e-4, (
+                        "2D distance is less than min_bs_ut_dist"
                     )
 
-                    # 3D UT-cell center distance must be <= max_bs_ut_dist
-                    assert ut_cell_dist_3d <= max_bs_ut_dist_vec[ii], (
-                        "3D distance exceeds max_bs_ut_dist"
+                    # 2D UT-cell center distance must be <= max_bs_ut_dist
+                    assert ut_cell_dist_2d <= max_bs_ut_dist_vec[ii] + 1e-4, (
+                        "2D distance exceeds max_bs_ut_dist"
                     )
 
     def test_wraparound(self, device, precision):
